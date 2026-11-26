@@ -104,9 +104,18 @@ export async function createSupplier(db: TestDatabase, tracker: TrackedRecords) 
   return supplier;
 }
 
-export async function createProduct(db: TestDatabase, tracker: TrackedRecords) {
+// The article number is the run tag, or `${tag}-${suffix}` for extra products.
+function productArticleNumber(tag: string, suffix?: string) {
+  return suffix ? `${tag}-${suffix}` : tag;
+}
+
+function isTaggedArticleNumber(articleNumber: string, tag: string) {
+  return articleNumber === tag || articleNumber.startsWith(`${tag}-`);
+}
+
+export async function createProduct(db: TestDatabase, tracker: TrackedRecords, suffix?: string) {
   const product = await db.product.create({
-    data: { articleNumber: tracker.tag, name: `${tracker.tag} Product` },
+    data: { articleNumber: productArticleNumber(tracker.tag, suffix), name: `${tracker.tag} Product` },
   });
   tracker.productIds.push(product.id);
 
@@ -120,8 +129,10 @@ export type PurchaseOrderStatus =
   | "RECEIVED"
   | "CANCELLED";
 
-// A purchase order with a single item. It is OPEN unless `status` is given
-// (no API route can set DRAFT or CANCELLED, so tests set it here directly).
+// A purchase order with one item (productId/quantityOrdered), plus any
+// `extraItems`. It is OPEN unless `status` is given (no API route can set
+// DRAFT or CANCELLED, so tests set it here directly). `itemId` is the first
+// item; `itemIds` lists all of them in creation order.
 export async function createPurchaseOrder(
   db: TestDatabase,
   tracker: TrackedRecords,
@@ -131,6 +142,8 @@ export async function createPurchaseOrder(
     productId: number;
     quantityOrdered: number;
     status?: PurchaseOrderStatus;
+    expectedDeliveryDate?: Date;
+    extraItems?: { productId: number; quantityOrdered: number }[];
   },
 ) {
   const purchaseOrder = await db.purchaseOrder.create({
@@ -139,15 +152,23 @@ export async function createPurchaseOrder(
       orderDate: new Date(),
       supplierId: options.supplierId,
       ...(options.status ? { status: options.status } : {}),
+      ...(options.expectedDeliveryDate ? { expectedDeliveryDate: options.expectedDeliveryDate } : {}),
       items: {
-        create: [{ productId: options.productId, quantityOrdered: options.quantityOrdered }],
+        create: [
+          { productId: options.productId, quantityOrdered: options.quantityOrdered },
+          ...(options.extraItems ?? []),
+        ],
       },
     },
-    include: { items: true },
+    include: { items: { orderBy: { id: "asc" } } },
   });
   tracker.purchaseOrderIds.push(purchaseOrder.id);
 
-  return { id: purchaseOrder.id, itemId: purchaseOrder.items[0].id };
+  return {
+    id: purchaseOrder.id,
+    itemId: purchaseOrder.items[0].id,
+    itemIds: purchaseOrder.items.map((item) => item.id),
+  };
 }
 
 function sameIds(actual: number[], expected: number[]) {
@@ -201,7 +222,10 @@ export async function cleanupTrackedRecords(db: TestDatabase, tracker: TrackedRe
     }
 
     const products = await tx.product.findMany({ where: { id: { in: productIds } } });
-    if (products.length !== productIds.length || products.some((p) => p.articleNumber !== tag)) {
+    if (
+      products.length !== productIds.length ||
+      products.some((p) => !isTaggedArticleNumber(p.articleNumber, tag))
+    ) {
       stop("a tracked product is missing or not tagged for this run");
     }
 
@@ -298,7 +322,10 @@ export async function cleanupTrackedRecords(db: TestDatabase, tracker: TrackedRe
     expectCount("purchase orders", deletedPurchaseOrders.count, purchaseOrderIds.length);
 
     const deletedProducts = await tx.product.deleteMany({
-      where: { id: { in: productIds }, articleNumber: tag },
+      where: {
+        id: { in: productIds },
+        OR: [{ articleNumber: tag }, { articleNumber: { startsWith: `${tag}-` } }],
+      },
     });
     expectCount("products", deletedProducts.count, productIds.length);
 

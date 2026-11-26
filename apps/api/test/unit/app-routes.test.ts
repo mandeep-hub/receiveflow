@@ -65,6 +65,7 @@ const SIGNED_IN_ROUTES = [
   "GET /purchase-orders/:id",
   "POST /receivings",
   "GET /receivings",
+  "GET /receivings/open-lines",
   "GET /receivings/report",
   "GET /receivings/:id",
 ];

@@ -1,4 +1,5 @@
-// Database-backed tests for POST /receivings. They run against
+// Database-backed tests for the receiving API (POST /receivings, the
+// receiving lists, open lines and the end-of-day report). They run against
 // receiveflow_test only:
 //   - test/guard.ts (loaded by `yarn test`) has already checked the URL and
 //     pointed DATABASE_URL at it;
@@ -38,27 +39,29 @@ let appPrisma: { $disconnect(): Promise<void> } | undefined;
 let server: Server | undefined;
 let baseUrl = "";
 
-type TestPo = { id: number; itemId: number };
+type TestPo = { id: number; itemId: number; itemIds: number[] };
 
-let partialPo: TestPo;
-let duplicatePo: TestPo;
-let fullPo: TestPo;
-let draftPo: TestPo;
-let cancelledPo: TestPo;
-let excessivePo: TestPo;
-let overPo: TestPo;
+// A short delivery's fitting reason and action, used where the test is not
+// about the codes themselves.
+const SHORT = { reasonCode: "LESS PCS IN BOX", actionStatus: "DELIVERED LESS" } as const;
+const OVER = { reasonCode: "EXTRA PCS", actionStatus: "WIN SUPPLIER" } as const;
 
-// Each invalid quantity gets its own purchase order (created in before()).
+const QUANTITY_ERROR = "Each item must have a quantityReceived that is a whole number of 0 or more";
+
+// One purchase order per test (created in before()), so no test depends on another.
+const pos: Record<string, TestPo> = {};
+
+// Each invalid quantity gets its own purchase order.
 const INVALID_QUANTITIES = [
-  ["zero", 0],
   ["negative", -1],
   ["fractional", 1.5],
   ["text", "3"],
+  ["missing", undefined],
 ] as const;
-const invalidQuantityPos = new Map<string, TestPo>();
-let reasonPo: TestPo;
-let authPo: TestPo;
+
+let warehouseUser: { id: number; email: string };
 let warehouseSession: TestSession;
+let scanArticleNumber = "";
 
 // "session" (default): cookie and CSRF token; "no-csrf": cookie only;
 // "none": neither.
@@ -84,8 +87,26 @@ async function postReceiving(body: unknown, auth: "session" | "no-csrf" | "none"
   return result;
 }
 
+async function getJson(path: string) {
+  const response = await fetch(`${baseUrl}${path}`, { headers: authHeaders(warehouseSession) });
+
+  return { status: response.status, body: await response.json().catch(() => null) };
+}
+
+// One line, one receiving: the shape most tests send.
+function oneLine(po: TestPo, line: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  return { purchaseOrderId: po.id, epCount: 1, items: [{ purchaseOrderItemId: po.itemId, ...line }], ...extra };
+}
+
+async function expectSaved(body: unknown) {
+  const response = await postReceiving(body);
+  assert.equal(response.status, 201, JSON.stringify(response.body));
+
+  return response.body;
+}
+
 // Checks a PO's saved state in the database: its number of receivings, the
-// total quantity received on its item, and its status. After a rejected
+// total quantity received on its first item, and its status. After a rejected
 // request, the expected values are the ones from before it, which proves
 // nothing was saved and nothing changed.
 async function assertPurchaseOrderState(
@@ -103,6 +124,29 @@ async function assertPurchaseOrderState(
 
   const purchaseOrder = await db!.purchaseOrder.findUnique({ where: { id: po.id } });
   assert.equal(purchaseOrder?.status, expected.status, "purchase order status");
+}
+
+// A refused request: the status, the exact error, and nothing saved or changed.
+async function expectRefused(
+  po: TestPo,
+  body: unknown,
+  status: number,
+  error: string,
+  state: { status: PurchaseOrderStatus; receivings: number; totalReceived: number } = {
+    status: "OPEN",
+    receivings: 0,
+    totalReceived: 0,
+  },
+) {
+  const response = await postReceiving(body);
+  assert.equal(response.status, status, JSON.stringify(response.body));
+  assert.deepEqual(response.body, { error });
+  await assertPurchaseOrderState(po, state);
+}
+
+// Moves a saved receiving to a given moment, to test report day boundaries.
+async function setReceivedAt(receivingId: number, iso: string) {
+  await db!.receiving.update({ where: { id: receivingId }, data: { receivedAt: new Date(iso) } });
 }
 
 before(async () => {
@@ -134,34 +178,42 @@ before(async () => {
     role: "WAREHOUSE",
     password: randomTestPassword(),
   });
+  warehouseUser = warehouse;
   warehouseSession = await loginAs(baseUrl, warehouse);
 
   // 5. Test records, all tagged with this run's tag.
   const supplier = await createSupplier(db, tracker);
   const product = await createProduct(db, tracker);
+  const scanProduct = await createProduct(db, tracker, "SCAN");
+  scanArticleNumber = scanProduct.articleNumber;
   const shared = { supplierId: supplier.id, productId: product.id, quantityOrdered: 10 };
 
-  partialPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "PARTIAL" });
-  duplicatePo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "DUPLICATE" });
+  const create = async (suffix: string, options: Partial<Parameters<typeof createPurchaseOrder>[2]> = {}) => {
+    pos[suffix] = await createPurchaseOrder(db!, tracker, { ...shared, suffix, ...options });
+  };
 
-  // One purchase order per test below, so no test depends on another.
-  fullPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "FULL" });
-  draftPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "DRAFT", status: "DRAFT" });
-  cancelledPo = await createPurchaseOrder(db, tracker, {
-    ...shared,
-    suffix: "CANCELLED",
-    status: "CANCELLED",
-  });
-  for (const [label] of INVALID_QUANTITIES) {
-    invalidQuantityPos.set(
-      label,
-      await createPurchaseOrder(db, tracker, { ...shared, suffix: `QUANTITY-${label.toUpperCase()}` }),
-    );
+  for (const suffix of [
+    "PARTIAL", "DUPLICATE", "FULL", "OLD-CODES", "SHORT-RULES", "ZERO", "ZERO-NO-REASON",
+    "OVER", "OVER-RULES", "SECOND-OVER", "EXACT-REASON", "EP-COUNT", "RECEIVED-BY", "REASON", "AUTH",
+    "REPORT-WINTER", "REPORT-SUMMER",
+  ]) {
+    await create(suffix);
   }
-  excessivePo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "EXCESSIVE" });
-  overPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "OVER" });
-  reasonPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "REASON" });
-  authPo = await createPurchaseOrder(db, tracker, { ...shared, suffix: "AUTH" });
+  await create("DRAFT", { status: "DRAFT" });
+  await create("CANCELLED", { status: "CANCELLED" });
+  for (const [label] of INVALID_QUANTITIES) {
+    await create(`QUANTITY-${label.toUpperCase()}`);
+  }
+
+  // Two lines, expected on 2001-02-10: one will be entered as 0, one not at all.
+  await create("REPORT-EXPECTED", {
+    expectedDeliveryDate: new Date("2001-02-10T00:00:00.000Z"),
+    extraItems: [{ productId: scanProduct.id, quantityOrdered: 7 }],
+  });
+
+  // Scan search: the scanned article is on this open PO and on a DRAFT one.
+  await create("SCAN-OPEN", { productId: scanProduct.id, quantityOrdered: 8 });
+  await create("SCAN-DRAFT", { productId: scanProduct.id, quantityOrdered: 8, status: "DRAFT" });
 });
 
 after(async () => {
@@ -180,41 +232,41 @@ after(async () => {
   }
 });
 
+// ---------- Saving: existing behaviour ----------
+
 test("a valid partial receipt is saved and the PO becomes PARTIALLY_RECEIVED", async () => {
-  const response = await postReceiving({
-    purchaseOrderId: partialPo.id,
-    epCount: 1,
-    items: [
-      { purchaseOrderItemId: partialPo.itemId, quantityReceived: 4, reasonCode: "PARTIAL_DELIVERY" },
-    ],
-  });
+  const po = pos.PARTIAL;
+  const body = await expectSaved(oneLine(po, { quantityReceived: 4, ...SHORT }));
 
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  assert.equal(response.body.purchaseOrderId, partialPo.id);
-  assert.equal(response.body.epCount, 1);
-  assert.equal(response.body.items.length, 1);
+  assert.equal(body.purchaseOrderId, po.id);
+  assert.equal(body.epCount, 1);
+  assert.equal(body.items.length, 1);
 
-  const [item] = response.body.items;
-  assert.equal(item.purchaseOrderItemId, partialPo.itemId);
+  const [item] = body.items;
+  assert.equal(item.purchaseOrderItemId, po.itemId);
   assert.equal(item.quantityReceived, 4);
-  assert.equal(item.reasonCode, "PARTIAL_DELIVERY");
+  assert.equal(item.reasonCode, "LESS PCS IN BOX");
+  assert.equal(item.actionStatus, "DELIVERED LESS");
+  assert.equal(item.quantityExpected, 10);
+  assert.equal(item.previouslyReceived, 0);
   assert.equal(item.totalReceived, 4);
   assert.equal(item.remainingQuantity, 6);
   assert.equal(item.difference, -6);
+  assert.equal(item.totalDifference, -6);
 
   // The database agrees with the response.
   const saved = await db!.receiving.findUnique({
-    where: { id: response.body.id },
+    where: { id: body.id },
     include: { items: true },
   });
   assert.ok(saved, "the receiving must be saved");
-  assert.equal(saved.purchaseOrderId, partialPo.id);
+  assert.equal(saved.purchaseOrderId, po.id);
   assert.deepEqual(
-    saved.items.map((i) => [i.purchaseOrderItemId, i.quantityReceived]),
-    [[partialPo.itemId, 4]],
+    saved.items.map((i) => [i.purchaseOrderItemId, i.quantityReceived, i.quantityExpected]),
+    [[po.itemId, 4, 10]],
   );
 
-  const purchaseOrder = await db!.purchaseOrder.findUnique({ where: { id: partialPo.id } });
+  const purchaseOrder = await db!.purchaseOrder.findUnique({ where: { id: po.id } });
   assert.equal(purchaseOrder?.status, "PARTIALLY_RECEIVED");
 });
 
@@ -236,174 +288,456 @@ test("a nonexistent purchase order returns 404 and saves no receiving", async ()
 });
 
 test("duplicate items in one request return 400 and save no receiving", async () => {
-  const response = await postReceiving({
-    purchaseOrderId: duplicatePo.id,
-    epCount: 1,
-    items: [
-      { purchaseOrderItemId: duplicatePo.itemId, quantityReceived: 3, reasonCode: "PARTIAL_DELIVERY" },
-      { purchaseOrderItemId: duplicatePo.itemId, quantityReceived: 3, reasonCode: "PARTIAL_DELIVERY" },
-    ],
-  });
+  const po = pos.DUPLICATE;
 
-  assert.equal(response.status, 400);
-  assert.deepEqual(response.body, {
-    error: `Duplicate purchaseOrderItemId ${duplicatePo.itemId} in request`,
-  });
-  assert.equal(await db!.receiving.count({ where: { purchaseOrderId: duplicatePo.id } }), 0);
-
-  // A rejected request must not change the purchase order either.
-  const purchaseOrder = await db!.purchaseOrder.findUnique({ where: { id: duplicatePo.id } });
-  assert.equal(purchaseOrder?.status, "OPEN");
+  await expectRefused(
+    po,
+    {
+      purchaseOrderId: po.id,
+      epCount: 1,
+      items: [
+        { purchaseOrderItemId: po.itemId, quantityReceived: 3, ...SHORT },
+        { purchaseOrderItemId: po.itemId, quantityReceived: 3, ...SHORT },
+      ],
+    },
+    400,
+    `Duplicate purchaseOrderItemId ${po.itemId} in request`,
+  );
 });
 
 test("a full receipt makes the PO RECEIVED, and a further receipt is refused", async () => {
-  // Receiving everything that is left needs no reason code.
-  const response = await postReceiving({
-    purchaseOrderId: fullPo.id,
-    epCount: 1,
-    items: [{ purchaseOrderItemId: fullPo.itemId, quantityReceived: 10 }],
-  });
+  const po = pos.FULL;
 
-  assert.equal(response.status, 201, JSON.stringify(response.body));
-  const [item] = response.body.items;
+  // Receiving everything that is outstanding needs no reason code.
+  const body = await expectSaved(oneLine(po, { quantityReceived: 10 }));
+  const [item] = body.items;
   assert.equal(item.quantityReceived, 10);
   assert.equal(item.reasonCode, null);
+  assert.equal(item.actionStatus, null);
   assert.equal(item.totalReceived, 10);
   assert.equal(item.remainingQuantity, 0);
   assert.equal(item.difference, 0);
-  await assertPurchaseOrderState(fullPo, { status: "RECEIVED", receivings: 1, totalReceived: 10 });
+  assert.equal(item.totalDifference, 0);
+  await assertPurchaseOrderState(po, { status: "RECEIVED", receivings: 1, totalReceived: 10 });
 
-  // The PO is now closed for receiving.
-  const again = await postReceiving({
-    purchaseOrderId: fullPo.id,
-    epCount: 1,
-    items: [{ purchaseOrderItemId: fullPo.itemId, quantityReceived: 1, reasonCode: "OTHER" }],
-  });
-
-  assert.equal(again.status, 409);
-  assert.deepEqual(again.body, {
-    error: "Purchase order is not open for receiving (status: RECEIVED)",
-  });
-  await assertPurchaseOrderState(fullPo, { status: "RECEIVED", receivings: 1, totalReceived: 10 });
+  // The PO is now closed for receiving, even for a valid over-delivery.
+  await expectRefused(
+    po,
+    oneLine(po, { quantityReceived: 1, ...OVER }),
+    409,
+    "Purchase order is not open for receiving (status: RECEIVED)",
+    { status: "RECEIVED", receivings: 1, totalReceived: 10 },
+  );
 });
 
-for (const [label, status] of [
-  ["DRAFT", "DRAFT"],
-  ["CANCELLED", "CANCELLED"],
-] as const) {
-  test(`a ${label} PO is refused with 409 and nothing is saved`, async () => {
-    const po = status === "DRAFT" ? draftPo : cancelledPo;
+for (const status of ["DRAFT", "CANCELLED"] as const) {
+  test(`a ${status} PO is refused with 409 and nothing is saved`, async () => {
+    const po = pos[status];
 
-    const response = await postReceiving({
-      purchaseOrderId: po.id,
-      epCount: 1,
-      items: [{ purchaseOrderItemId: po.itemId, quantityReceived: 5, reasonCode: "PARTIAL_DELIVERY" }],
-    });
-
-    assert.equal(response.status, 409);
-    assert.deepEqual(response.body, {
-      error: `Purchase order is not open for receiving (status: ${status})`,
-    });
-    await assertPurchaseOrderState(po, { status, receivings: 0, totalReceived: 0 });
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 5, ...SHORT }),
+      409,
+      `Purchase order is not open for receiving (status: ${status})`,
+      { status, receivings: 0, totalReceived: 0 },
+    );
   });
 }
 
 for (const [label, quantityReceived] of INVALID_QUANTITIES) {
   test(`an invalid quantity (${label}) is refused with 400 and nothing is saved`, async () => {
-    const po = invalidQuantityPos.get(label)!;
+    const po = pos[`QUANTITY-${label.toUpperCase()}`];
 
-    const response = await postReceiving({
-      purchaseOrderId: po.id,
-      epCount: 1,
-      items: [{ purchaseOrderItemId: po.itemId, quantityReceived, reasonCode: "PARTIAL_DELIVERY" }],
-    });
-
-    assert.equal(response.status, 400);
-    assert.deepEqual(response.body, {
-      error: "Each item must have a quantityReceived greater than 0",
-    });
-    await assertPurchaseOrderState(po, { status: "OPEN", receivings: 0, totalReceived: 0 });
+    await expectRefused(po, oneLine(po, { quantityReceived, ...SHORT }), 400, QUANTITY_ERROR);
   });
 }
 
-test("more than the ordered quantity is refused with 400 and nothing is saved", async () => {
-  const response = await postReceiving({
-    purchaseOrderId: excessivePo.id,
-    epCount: 1,
-    items: [{ purchaseOrderItemId: excessivePo.itemId, quantityReceived: 11 }],
-  });
-
-  assert.equal(response.status, 400);
-  assert.deepEqual(response.body, {
-    error: `Quantity received exceeds the remaining quantity for purchase order item ${excessivePo.itemId}`,
-  });
-  await assertPurchaseOrderState(excessivePo, { status: "OPEN", receivings: 0, totalReceived: 0 });
-});
-
-test("over-receiving after a partial receipt is refused and the first receipt is kept", async () => {
-  const first = await postReceiving({
-    purchaseOrderId: overPo.id,
-    epCount: 1,
-    items: [{ purchaseOrderItemId: overPo.itemId, quantityReceived: 4, reasonCode: "PARTIAL_DELIVERY" }],
-  });
-
-  assert.equal(first.status, 201, JSON.stringify(first.body));
-  await assertPurchaseOrderState(overPo, { status: "PARTIALLY_RECEIVED", receivings: 1, totalReceived: 4 });
-
-  // Only 6 are left, so 7 is too many.
-  const second = await postReceiving({
-    purchaseOrderId: overPo.id,
-    epCount: 1,
-    items: [{ purchaseOrderItemId: overPo.itemId, quantityReceived: 7, reasonCode: "PARTIAL_DELIVERY" }],
-  });
-
-  assert.equal(second.status, 400);
-  assert.deepEqual(second.body, {
-    error: `Quantity received exceeds the remaining quantity for purchase order item ${overPo.itemId}`,
-  });
-  await assertPurchaseOrderState(overPo, { status: "PARTIALLY_RECEIVED", receivings: 1, totalReceived: 4 });
-});
-
 test("a partial delivery without a reason code is refused with 400 and nothing is saved", async () => {
-  for (const reasonCode of [undefined, ""]) {
-    const response = await postReceiving({
-      purchaseOrderId: reasonPo.id,
-      epCount: 1,
-      items: [{ purchaseOrderItemId: reasonPo.itemId, quantityReceived: 4, reasonCode }],
-    });
+  const po = pos.REASON;
 
-    assert.equal(response.status, 400, `reasonCode ${JSON.stringify(reasonCode)}`);
-    assert.deepEqual(response.body, { error: "reasonCode is required for a partial delivery" });
-    await assertPurchaseOrderState(reasonPo, { status: "OPEN", receivings: 0, totalReceived: 0 });
+  for (const reasonCode of [undefined, null, ""]) {
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 4, reasonCode, actionStatus: "DELIVERED LESS" }),
+      400,
+      "reasonCode is required for a partial delivery",
+    );
   }
 });
 
 test("a receiving without a session is refused with 401 and nothing is saved", async () => {
-  const response = await postReceiving(
-    {
-      purchaseOrderId: authPo.id,
-      epCount: 1,
-      items: [{ purchaseOrderItemId: authPo.itemId, quantityReceived: 10 }],
-    },
-    "none",
-  );
+  const po = pos.AUTH;
+  const response = await postReceiving(oneLine(po, { quantityReceived: 10 }), "none");
 
   assert.equal(response.status, 401);
   assert.deepEqual(response.body, { error: "Authentication required" });
-  await assertPurchaseOrderState(authPo, { status: "OPEN", receivings: 0, totalReceived: 0 });
+  await assertPurchaseOrderState(po, { status: "OPEN", receivings: 0, totalReceived: 0 });
 });
 
 test("a receiving with a session but no CSRF token is refused with 403 and nothing is saved", async () => {
-  const response = await postReceiving(
-    {
-      purchaseOrderId: authPo.id,
-      epCount: 1,
-      items: [{ purchaseOrderItemId: authPo.itemId, quantityReceived: 10 }],
-    },
-    "no-csrf",
-  );
+  const po = pos.AUTH;
+  const response = await postReceiving(oneLine(po, { quantityReceived: 10 }), "no-csrf");
 
   assert.equal(response.status, 403);
   assert.deepEqual(response.body, { error: "Invalid or missing CSRF token" });
-  await assertPurchaseOrderState(authPo, { status: "OPEN", receivings: 0, totalReceived: 0 });
+  await assertPurchaseOrderState(po, { status: "OPEN", receivings: 0, totalReceived: 0 });
+});
+
+// ---------- Reason and action codes ----------
+
+test("old reason and action codes are refused; only the Excel codes are accepted", async () => {
+  const po = pos["OLD-CODES"];
+
+  for (const reasonCode of ["PARTIAL_DELIVERY", "MISSING_ITEM", "OTHER", "missing item"]) {
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 4, reasonCode, actionStatus: "DELIVERED LESS" }),
+      400,
+      "Invalid reasonCode",
+    );
+  }
+
+  for (const actionStatus of ["FOLLOW_UP", "NO_ACTION", "delivered less"]) {
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 4, reasonCode: "MISSING ITEM", actionStatus }),
+      400,
+      "Invalid actionStatus",
+    );
+  }
+});
+
+test("a short delivery needs a short-delivery reason and an action", async () => {
+  const po = pos["SHORT-RULES"];
+
+  await expectRefused(
+    po,
+    oneLine(po, { quantityReceived: 4, reasonCode: "LESS PCS IN BOX" }),
+    400,
+    "actionStatus is required for a discrepancy",
+  );
+
+  for (const reasonCode of ["EXTRA PCS", "MORE PCS IN BOX", "EXTRA PALLET", "EXTRA BOXES"]) {
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 4, reasonCode, actionStatus: "DELIVERED LESS" }),
+      400,
+      `reasonCode ${reasonCode} does not fit a short delivery`,
+    );
+  }
+
+  // BAD QUALITY fits a short delivery.
+  const body = await expectSaved(
+    oneLine(po, { quantityReceived: 4, reasonCode: "BAD QUALITY", actionStatus: "REJECTED" }),
+  );
+  assert.equal(body.items[0].reasonCode, "BAD QUALITY");
+  assert.equal(body.items[0].actionStatus, "REJECTED");
+});
+
+test("an exact delivery with a reason needs an action", async () => {
+  const po = pos["EXACT-REASON"];
+
+  await expectRefused(
+    po,
+    oneLine(po, { quantityReceived: 10, reasonCode: "BAD QUALITY" }),
+    400,
+    "actionStatus is required when a reasonCode is given",
+  );
+
+  const body = await expectSaved(
+    oneLine(po, { quantityReceived: 10, reasonCode: "BAD QUALITY", actionStatus: "WRITE-OFF SUPPLIER" }),
+  );
+  assert.equal(body.items[0].difference, 0);
+  await assertPurchaseOrderState(po, { status: "RECEIVED", receivings: 1, totalReceived: 10 });
+});
+
+// ---------- Zero delivered ----------
+
+test("zero delivered is saved as 0 with a reason and action, and the PO stays OPEN", async () => {
+  const po = pos.ZERO;
+  const body = await expectSaved(
+    oneLine(po, { quantityReceived: 0, reasonCode: "MISSING ITEM", actionStatus: "NOT DELIVERED" }),
+  );
+
+  const [item] = body.items;
+  assert.equal(item.quantityReceived, 0);
+  assert.equal(item.quantityExpected, 10);
+  assert.equal(item.difference, -10);
+  assert.equal(item.totalReceived, 0);
+  assert.equal(item.remainingQuantity, 10);
+
+  // A real row with 0 exists: "entered as 0" is not "not entered".
+  const saved = await db!.receivingItem.findMany({ where: { purchaseOrderItemId: po.itemId } });
+  assert.deepEqual(saved.map((i) => i.quantityReceived), [0]);
+  await assertPurchaseOrderState(po, { status: "OPEN", receivings: 1, totalReceived: 0 });
+});
+
+test("zero delivered without a reason or action is refused", async () => {
+  const po = pos["ZERO-NO-REASON"];
+
+  await expectRefused(po, oneLine(po, { quantityReceived: 0 }), 400, "reasonCode is required for a partial delivery");
+  await expectRefused(
+    po,
+    oneLine(po, { quantityReceived: 0, reasonCode: "MISSING ITEM" }),
+    400,
+    "actionStatus is required for a discrepancy",
+  );
+});
+
+// ---------- Over-delivery ----------
+
+test("an over-delivery needs an over-delivery reason and an action", async () => {
+  const po = pos["OVER-RULES"];
+
+  await expectRefused(po, oneLine(po, { quantityReceived: 11 }), 400, "reasonCode is required for an over-delivery");
+  await expectRefused(
+    po,
+    oneLine(po, { quantityReceived: 11, reasonCode: "EXTRA PCS" }),
+    400,
+    "actionStatus is required for a discrepancy",
+  );
+
+  for (const reasonCode of ["LESS PCS IN BOX", "MISSING ITEM"]) {
+    await expectRefused(
+      po,
+      oneLine(po, { quantityReceived: 11, reasonCode, actionStatus: "WIN SUPPLIER" }),
+      400,
+      `reasonCode ${reasonCode} does not fit an over-delivery`,
+    );
+  }
+});
+
+test("an over-delivery with a fitting reason and action is saved and the PO becomes RECEIVED", async () => {
+  const po = pos.OVER;
+  const body = await expectSaved(oneLine(po, { quantityReceived: 11, reasonCode: "EXTRA PALLET", actionStatus: "CORRECTED" }));
+
+  const [item] = body.items;
+  assert.equal(item.quantityReceived, 11);
+  assert.equal(item.quantityExpected, 10);
+  assert.equal(item.difference, 1);
+  assert.equal(item.totalReceived, 11);
+  assert.equal(item.totalDifference, 1);
+  assert.equal(item.remainingQuantity, 0);
+  await assertPurchaseOrderState(po, { status: "RECEIVED", receivings: 1, totalReceived: 11 });
+});
+
+test("a second delivery is compared with what was outstanding, in every endpoint", async () => {
+  const po = pos["SECOND-OVER"];
+
+  await expectSaved(oneLine(po, { quantityReceived: 4, ...SHORT }));
+  await assertPurchaseOrderState(po, { status: "PARTIALLY_RECEIVED", receivings: 1, totalReceived: 4 });
+
+  // 6 were outstanding and 7 arrived: 1 over on this delivery and on the line.
+  const second = await expectSaved(oneLine(po, { quantityReceived: 7, ...OVER }));
+  const [item] = second.items;
+  assert.equal(item.previouslyReceived, 4);
+  assert.equal(item.quantityExpected, 6);
+  assert.equal(item.difference, 1);
+  assert.equal(item.totalReceived, 11);
+  assert.equal(item.totalDifference, 1);
+  await assertPurchaseOrderState(po, { status: "RECEIVED", receivings: 2, totalReceived: 11 });
+
+  // GET /receivings/:id used to report 7 - 10 = -3 here.
+  const single = await getJson(`/receivings/${second.id}`);
+  assert.equal(single.status, 200);
+  assert.equal(single.body.items[0].difference, 1);
+  assert.equal(single.body.items[0].quantityExpected, 6);
+  assert.equal(single.body.items[0].totalDifference, 1);
+
+  const list = await getJson("/receivings");
+  assert.equal(list.status, 200);
+  const listed = list.body.find((r: { id: number }) => r.id === second.id);
+  assert.equal(listed.items[0].difference, 1);
+  assert.equal(listed.items[0].totalDifference, 1);
+});
+
+// ---------- EP Kasser and user ----------
+
+test("EP Kasser: empty is stored as null, 0 as 0, and invalid values are refused", async () => {
+  const po = pos["EP-COUNT"];
+  const line = { quantityReceived: 1, ...SHORT };
+  const cases: [unknown, number | null][] = [
+    [undefined, null],
+    [null, null],
+    [0, 0],
+    [3, 3],
+  ];
+
+  for (const [index, [epCount, stored]] of cases.entries()) {
+    const body = await expectSaved({
+      purchaseOrderId: po.id,
+      ...(epCount === undefined ? {} : { epCount }),
+      items: [{ purchaseOrderItemId: po.itemId, ...line }],
+    });
+    assert.equal(body.epCount, stored, `epCount ${JSON.stringify(epCount)}`);
+
+    const saved = await db!.receiving.findUnique({ where: { id: body.id } });
+    assert.equal(saved?.epCount, stored);
+    // EP Kasser never changes quantities.
+    assert.equal(body.items[0].quantityReceived, 1);
+    assert.equal(body.items[0].quantityExpected, 10 - index);
+  }
+
+  for (const epCount of ["", "2", -1, 1.5]) {
+    await expectRefused(
+      po,
+      { purchaseOrderId: po.id, epCount, items: [{ purchaseOrderItemId: po.itemId, ...line }] },
+      400,
+      "epCount must be empty (null) or a whole number of 0 or more",
+      { status: "PARTIALLY_RECEIVED", receivings: 4, totalReceived: 4 },
+    );
+  }
+});
+
+test("the receiving user is always the logged-in user, whatever the body says", async () => {
+  const po = pos["RECEIVED-BY"];
+  const body = await expectSaved(oneLine(po, { quantityReceived: 10 }, { receivedById: warehouseUser.id + 999_999 }));
+
+  assert.equal(body.receivedById, warehouseUser.id);
+  const saved = await db!.receiving.findUnique({ where: { id: body.id } });
+  assert.equal(saved?.receivedById, warehouseUser.id);
+
+  // Only the id and email are returned with a receiving, never the password hash.
+  const single = await getJson(`/receivings/${body.id}`);
+  assert.deepEqual(single.body.receivedBy, { id: warehouseUser.id, email: warehouseUser.email });
+});
+
+// ---------- End-of-day report ----------
+
+// Report rows of one receiving (the response is untyped JSON).
+function rowsFor(report: { rows: any[] }, receivingId: number): any[] {
+  return report.rows.filter((row) => row.receivingId === receivingId);
+}
+
+for (const [season, suffix, receivedAt, day, dayBefore] of [
+  ["winter (CET)", "REPORT-WINTER", "2001-01-15T23:30:00.000Z", "2001-01-16", "2001-01-15"],
+  ["summer (CEST)", "REPORT-SUMMER", "2001-07-15T22:30:00.000Z", "2001-07-16", "2001-07-15"],
+] as const) {
+  test(`the report day follows Copenhagen time in ${season}`, async () => {
+    const po = pos[suffix];
+    const body = await expectSaved(oneLine(po, { quantityReceived: 4, ...SHORT }, { epCount: 2 }));
+
+    // 00:30 in Copenhagen, but still the previous day in UTC.
+    await setReceivedAt(body.id, receivedAt);
+
+    const report = await getJson(`/receivings/report?date=${day}`);
+    assert.equal(report.status, 200);
+    assert.equal(report.body.timeZone, "Europe/Copenhagen");
+    const [row] = rowsFor(report.body, body.id);
+    assert.ok(row, `the receiving must be on ${day}`);
+    assert.equal(row.day, day);
+    assert.equal(row.poNumber, `${tracker.tag}-${suffix}`);
+    assert.equal(row.articleNumber, tracker.tag);
+    assert.equal(row.receivedBy, warehouseUser.email);
+    assert.equal(row.quantityOrdered, 10);
+    assert.equal(row.quantityReceived, 4);
+    assert.equal(row.quantityExpected, 10);
+    assert.equal(row.remainingQuantity, 10);
+    assert.equal(row.difference, -6);
+    assert.equal(row.totalDifference, -6);
+    assert.equal(row.reasonCode, "LESS PCS IN BOX");
+    assert.equal(row.actionStatus, "DELIVERED LESS");
+    assert.equal(row.epCount, 2);
+
+    const before = await getJson(`/receivings/report?date=${dayBefore}`);
+    assert.equal(before.status, 200);
+    assert.equal(rowsFor(before.body, body.id).length, 0, `the receiving must not be on ${dayBefore}`);
+  });
+}
+
+test("the report keeps a line entered as 0 apart from a line not entered", async () => {
+  const po = pos["REPORT-EXPECTED"];
+  const [zeroLineId, notEnteredLineId] = po.itemIds;
+
+  const body = await expectSaved({
+    purchaseOrderId: po.id,
+    epCount: null,
+    items: [
+      { purchaseOrderItemId: zeroLineId, quantityReceived: 0, reasonCode: "MISSING ITEM", actionStatus: "NOT DELIVERED" },
+    ],
+  });
+  await setReceivedAt(body.id, "2001-02-10T09:00:00.000Z");
+
+  const report = await getJson("/receivings/report?date=2001-02-10");
+  assert.equal(report.status, 200);
+
+  // Entered as 0: a delivery row with quantity 0.
+  const [row] = rowsFor(report.body, body.id);
+  assert.equal(row.purchaseOrderItemId, zeroLineId);
+  assert.equal(row.quantityReceived, 0);
+  assert.equal(row.difference, -10);
+  assert.equal(row.epCount, null);
+
+  // Not entered: listed as expected but not received, and not as a row.
+  const notReceived = report.body.notReceived.filter((line: { purchaseOrderId: number }) => line.purchaseOrderId === po.id);
+  assert.deepEqual(
+    notReceived.map((line: { purchaseOrderItemId: number; quantityExpected: number; previouslyReceived: number }) => [
+      line.purchaseOrderItemId,
+      line.quantityExpected,
+      line.previouslyReceived,
+    ]),
+    [[notEnteredLineId, 7, 0]],
+  );
+  assert.equal(
+    report.body.rows.some((r: { purchaseOrderItemId: number }) => r.purchaseOrderItemId === notEnteredLineId),
+    false,
+  );
+  assert.ok(report.body.summary.totalNotReceived >= 1);
+});
+
+test("the report refuses malformed and impossible dates", async () => {
+  for (const date of ["", "2026-1-5", "2026-02-30", "2027-02-29", "yesterday"]) {
+    const report = await getJson(`/receivings/report?date=${encodeURIComponent(date)}`);
+    assert.equal(report.status, 400, date);
+    assert.deepEqual(report.body, { error: "Valid date is required in YYYY-MM-DD format" });
+  }
+});
+
+// ---------- Open lines (receiving screen and scanning) ----------
+
+test("open lines: a scanned article number finds its lines on open POs only", async () => {
+  const response = await getJson(`/receivings/open-lines?search=${encodeURIComponent(scanArticleNumber.toLowerCase())}`);
+  assert.equal(response.status, 200);
+
+  const ours = response.body.filter((line: { poNumber: string }) => line.poNumber.startsWith(`${tracker.tag}-`));
+  const byPo = new Map(ours.map((line: { poNumber: string }) => [line.poNumber, line]));
+
+  // The open PO with that article and the expected-delivery PO's second line;
+  // never the DRAFT PO, and never lines of other articles.
+  assert.ok(byPo.has(`${tracker.tag}-SCAN-OPEN`));
+  assert.ok(!byPo.has(`${tracker.tag}-SCAN-DRAFT`));
+  assert.ok(ours.every((line: { articleNumber: string }) => line.articleNumber === scanArticleNumber));
+
+  const open = byPo.get(`${tracker.tag}-SCAN-OPEN`) as Record<string, unknown>;
+  assert.equal(open.purchaseOrderItemId, pos["SCAN-OPEN"].itemId);
+  assert.equal(open.quantityOrdered, 8);
+  assert.equal(open.previouslyReceived, 0);
+  assert.equal(open.quantityExpected, 8);
+  assert.equal(open.purchaseOrderStatus, "OPEN");
+});
+
+test("open lines: a PO number search returns all its lines with received totals", async () => {
+  // PARTIAL received 4 of 10 in the first test of this file (tests in a file
+  // run in order).
+  const response = await getJson(`/receivings/open-lines?search=${encodeURIComponent(`${tracker.tag}-PARTIAL`)}`);
+  assert.equal(response.status, 200);
+
+  const line = response.body.find((l: { purchaseOrderItemId: number }) => l.purchaseOrderItemId === pos.PARTIAL.itemId);
+  assert.ok(line, "the partially received line must be listed");
+  assert.equal(line.previouslyReceived, 4);
+  assert.equal(line.quantityExpected, 6);
+  assert.equal(line.totalDifference, -6);
+
+  // Fully received POs are not listed.
+  const full = await getJson(`/receivings/open-lines?search=${encodeURIComponent(`${tracker.tag}-FULL`)}`);
+  assert.equal(
+    full.body.some((l: { purchaseOrderId: number }) => l.purchaseOrderId === pos.FULL.id),
+    false,
+  );
+});
+
+test("open lines: an overly long search is refused", async () => {
+  const response = await getJson(`/receivings/open-lines?search=${"x".repeat(101)}`);
+  assert.equal(response.status, 400);
+  assert.deepEqual(response.body, { error: "search must be text of at most 100 characters" });
 });

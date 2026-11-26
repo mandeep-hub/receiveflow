@@ -76,16 +76,29 @@ model Receiving {
   id         Int      @id @default(autoincrement())
   receivedAt DateTime @default(now())
 
-  epCount         Int
+  // EP Kasser. null means the employee left it empty, which is not the same
+  // as 0. It never affects delivered quantities.
+  epCount         Int?
   purchaseOrderId Int
   purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+
+  // The logged-in user who saved this receiving (always taken from the
+  // session). null on receivings saved before this was recorded.
+  receivedById Int?
+  receivedBy   User? @relation(fields: [receivedById], references: [id], onDelete: Restrict)
 
   items ReceivingItem[]
 }
 
 model ReceivingItem {
   id               Int     @id @default(autoincrement())
+  // The actual delivered quantity, entered directly. 0 means nothing arrived;
+  // a PO line that was not entered has no ReceivingItem at all.
   quantityReceived Int
+  // What was still outstanding on the PO line just before this delivery,
+  // frozen when it was saved. Difference = quantityReceived - quantityExpected.
+  // null on receivings saved before this was recorded.
+  quantityExpected Int?
   reasonCode       String?
   actionStatus     String?
 
@@ -109,7 +122,8 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  sessions Session[]
+  sessions   Session[]
+  receivings Receiving[]
 }
 
 model Session {

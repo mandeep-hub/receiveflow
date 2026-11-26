@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import prisma from "./lib/prisma.js";
 import type { Prisma } from "./generated/prisma/client.js";
+import type { PurchaseOrderStatus } from "./generated/prisma/enums.js";
 import { createAuth } from "./auth/index.js";
 import { loadAuthConfig } from "./auth/config.js";
 import { prismaAuthStore } from "./auth/store.js";
@@ -13,6 +14,17 @@ import {
   resetUserPassword,
   UserAdminError,
 } from "./auth/userAdmin.js";
+import {
+  deliveryFigures,
+  deliveryFiguresByItem,
+  outstandingQuantity,
+} from "./receiving/quantities.js";
+import { parseEpCount, validateReceivingLine } from "./receiving/rules.js";
+import {
+  WAREHOUSE_TIME_ZONE,
+  warehouseDate,
+  warehouseDayRange,
+} from "./receiving/warehouseDay.js";
 
 const authConfig = loadAuthConfig();
 const auth = createAuth({ store: prismaAuthStore, config: authConfig });
@@ -487,28 +499,72 @@ app.get("/purchase-orders/:id", async (req, res) => {
 });
 
 //Receiving endpoint
-const RECEIVING_REASON_CODES = [
-  "MISSING_ITEM",
-  "PARTIAL_DELIVERY",
-  "DAMAGED",
-  "QUALITY_ISSUE",
-  "NO_LABEL",
-  "QUALITY_ISSUE_AFTER_RECEIVING",
-  "OTHER",
-] as const;
+// Reason and action codes, quantity maths and line validation live in
+// src/receiving/ (rules.ts, quantities.ts) so every endpoint uses the same
+// rules.
 
-const RECEIVING_ACTION_STATUSES = [
-  "FOLLOW_UP",
-  "CREDIT_REQUEST",
-  "REPLACEMENT_REQUEST",
-  "RETURNED_TO_SUPPLIER",
-  "NO_ACTION",
-] as const;
-
-const RECEIVABLE_PURCHASE_ORDER_STATUSES = ["OPEN", "PARTIALLY_RECEIVED"];
+const RECEIVABLE_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = ["OPEN", "PARTIALLY_RECEIVED"];
 
 // Set deliberately; received quantities must not override them.
-const FIXED_PURCHASE_ORDER_STATUSES = ["DRAFT", "CANCELLED"];
+const FIXED_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = ["DRAFT", "CANCELLED"];
+
+// Only these user fields are ever returned with a receiving (never the
+// password hash).
+const RECEIVED_BY_SELECT = { select: { id: true, email: true } } as const;
+
+// Delivery figures (quantityExpected, difference, totals) for every delivery
+// ever made on the given PO lines, keyed by ReceivingItem id. Loads each
+// line's complete history, so the figures are right whichever deliveries the
+// caller is showing.
+async function loadDeliveryFigures(
+  db: Prisma.TransactionClient | typeof prisma,
+  purchaseOrderItemIds: number[],
+) {
+  if (purchaseOrderItemIds.length === 0) {
+    return new Map<number, ReturnType<typeof deliveryFigures>>();
+  }
+
+  const history = await db.receivingItem.findMany({
+    where: { purchaseOrderItemId: { in: purchaseOrderItemIds } },
+    select: {
+      id: true,
+      receivingId: true,
+      purchaseOrderItemId: true,
+      quantityReceived: true,
+      quantityExpected: true,
+      purchaseOrderItem: { select: { quantityOrdered: true } },
+    },
+  });
+
+  const quantityOrderedByLine = new Map(
+    history.map((item) => [item.purchaseOrderItemId, item.purchaseOrderItem.quantityOrdered]),
+  );
+
+  return deliveryFiguresByItem(history, quantityOrderedByLine);
+}
+
+// Total delivered so far per PO line.
+async function loadReceivedTotals(purchaseOrderItemIds: number[]) {
+  const totals = new Map<number, number>();
+
+  if (purchaseOrderItemIds.length === 0) {
+    return totals;
+  }
+
+  const items = await prisma.receivingItem.findMany({
+    where: { purchaseOrderItemId: { in: purchaseOrderItemIds } },
+    select: { purchaseOrderItemId: true, quantityReceived: true },
+  });
+
+  for (const item of items) {
+    totals.set(
+      item.purchaseOrderItemId,
+      (totals.get(item.purchaseOrderItemId) ?? 0) + item.quantityReceived,
+    );
+  }
+
+  return totals;
+}
 
 // Thrown inside a transaction to roll it back and return an HTTP error.
 class HttpError extends Error {
@@ -610,7 +666,7 @@ async function updatePurchaseOrderStatus(
 
 app.post("/receivings", async (req, res) => {
   try {
-    const { purchaseOrderId, epCount, items } = req.body;
+    const { purchaseOrderId, epCount, items } = req.body ?? {};
 
     if (!Number.isInteger(purchaseOrderId) || purchaseOrderId <= 0) {
       return res.status(400).json({
@@ -618,11 +674,18 @@ app.post("/receivings", async (req, res) => {
       });
     }
 
-    if (!Number.isInteger(epCount) || epCount < 0) {
+    // EP Kasser: null or missing means "left empty" and is stored as null,
+    // never as 0. It has no effect on any quantity.
+    const parsedEpCount = parseEpCount(epCount);
+
+    if (parsedEpCount === undefined) {
       return res.status(400).json({
-        error: "Valid epCount is required",
+        error: "epCount must be empty (null) or a whole number of 0 or more",
       });
     }
+
+    // Always the logged-in user; anything sent in the body is ignored.
+    const receivedById = res.locals.auth!.user.id;
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
@@ -691,9 +754,20 @@ app.post("/receivings", async (req, res) => {
 
           const seenPurchaseOrderItemIds = new Set<number>();
 
+          // The checked lines, as they will be saved.
+          const linesToSave: {
+            purchaseOrderItemId: number;
+            quantityReceived: number;
+            quantityExpected: number;
+            reasonCode: string | null;
+            actionStatus: string | null;
+          }[] = [];
+
           // Validate each receiving item.
           for (const item of items) {
             if (
+              typeof item !== "object" ||
+              item === null ||
               !Number.isInteger(item.purchaseOrderItemId) ||
               item.purchaseOrderItemId <= 0
             ) {
@@ -714,16 +788,6 @@ app.post("/receivings", async (req, res) => {
 
             seenPurchaseOrderItemIds.add(item.purchaseOrderItemId);
 
-            if (
-              !Number.isInteger(item.quantityReceived) ||
-              item.quantityReceived <= 0
-            ) {
-              throw new HttpError(
-                400,
-                "Each item must have a quantityReceived greater than 0",
-              );
-            }
-
             const purchaseOrderItem = purchaseOrder.items.find(
               (poItem) => poItem.id === item.purchaseOrderItemId,
             );
@@ -738,54 +802,34 @@ app.post("/receivings", async (req, res) => {
             const previouslyReceived =
               previouslyReceivedByItem.get(item.purchaseOrderItemId) ?? 0;
 
-            const remainingQuantity =
-              purchaseOrderItem.quantityOrdered - previouslyReceived;
+            // What was still expected before this delivery. The delivered
+            // quantity is compared with this; over-delivery is allowed with
+            // a fitting reason and an action (see validateReceivingLine).
+            const quantityExpected = outstandingQuantity(
+              purchaseOrderItem.quantityOrdered,
+              previouslyReceived,
+            );
 
-            // Do not allow receiving more than the remaining quantity.
-            if (item.quantityReceived > remainingQuantity) {
-              throw new HttpError(
-                400,
-                `Quantity received exceeds the remaining quantity for purchase order item ${item.purchaseOrderItemId}`,
-              );
+            const result = validateReceivingLine(item, quantityExpected);
+
+            if (!result.ok) {
+              throw new HttpError(400, result.error);
             }
 
-            // A delivery is partial when it is less than the quantity
-            // still remaining on the purchase order item.
-            if (item.quantityReceived < remainingQuantity && !item.reasonCode) {
-              throw new HttpError(
-                400,
-                "reasonCode is required for a partial delivery",
-              );
-            }
-
-            if (
-              item.reasonCode !== undefined &&
-              item.reasonCode !== null &&
-              !RECEIVING_REASON_CODES.includes(item.reasonCode)
-            ) {
-              throw new HttpError(400, "Invalid reasonCode");
-            }
-
-            if (
-              item.actionStatus !== undefined &&
-              item.actionStatus !== null &&
-              !RECEIVING_ACTION_STATUSES.includes(item.actionStatus)
-            ) {
-              throw new HttpError(400, "Invalid actionStatus");
-            }
+            linesToSave.push({
+              purchaseOrderItemId: item.purchaseOrderItemId,
+              quantityExpected,
+              ...result.value,
+            });
           }
 
           const receiving = await tx.receiving.create({
             data: {
               purchaseOrderId,
-              epCount,
+              epCount: parsedEpCount,
+              receivedById,
               items: {
-                create: items.map((item: any) => ({
-                  purchaseOrderItemId: item.purchaseOrderItemId,
-                  quantityReceived: item.quantityReceived,
-                  reasonCode: item.reasonCode ?? null,
-                  actionStatus: item.actionStatus ?? null,
-                })),
+                create: linesToSave,
               },
             },
             include: {
@@ -811,20 +855,16 @@ app.post("/receivings", async (req, res) => {
           (poItem) => poItem.id === item.purchaseOrderItemId,
         );
 
-        const previouslyReceived =
-          previouslyReceivedByItem.get(item.purchaseOrderItemId) ?? 0;
-
-        const totalReceived = previouslyReceived + item.quantityReceived;
-
+        // Every saved line belongs to the PO (checked above).
         return {
           ...item,
-          totalReceived,
-          remainingQuantity: purchaseOrderItem
-            ? purchaseOrderItem.quantityOrdered - totalReceived
-            : null,
-          difference: purchaseOrderItem
-            ? totalReceived - purchaseOrderItem.quantityOrdered
-            : null,
+          ...deliveryFigures({
+            quantityOrdered: purchaseOrderItem!.quantityOrdered,
+            previouslyReceived:
+              previouslyReceivedByItem.get(item.purchaseOrderItemId) ?? 0,
+            quantityReceived: item.quantityReceived,
+            quantityExpected: item.quantityExpected,
+          }),
         };
       }),
     };
@@ -927,6 +967,7 @@ app.get("/receivings", async (req, res) => {
             },
           },
         },
+        receivedBy: RECEIVED_BY_SELECT,
         items: {
           include: {
             purchaseOrderItem: {
@@ -942,12 +983,18 @@ app.get("/receivings", async (req, res) => {
       },
     });
 
+    // This list holds every receiving, so it is each line's full history.
+    const allItems = receivings.flatMap((receiving) => receiving.items);
+    const figures = deliveryFiguresByItem(
+      allItems,
+      new Map(allItems.map((item) => [item.purchaseOrderItemId, item.purchaseOrderItem.quantityOrdered])),
+    );
+
     const response = receivings.map((receiving) => ({
       ...receiving,
       items: receiving.items.map((item) => ({
         ...item,
-        difference:
-          item.quantityReceived - item.purchaseOrderItem.quantityOrdered,
+        ...figures.get(item.id),
       })),
     }));
 
@@ -961,25 +1008,108 @@ app.get("/receivings", async (req, res) => {
   }
 });
 
+// Open PO lines for the receiving screen, with what has been delivered so
+// far added up on the server. `search` (optional) matches a PO number or an
+// article number, case-insensitively, so a scanned article number finds its
+// lines. A line matches when its PO number or its own article number does.
+// Lines with nothing outstanding are included: an over-delivery can still
+// be recorded on them while the PO is open.
+const MAX_OPEN_LINES_SEARCH_LENGTH = 100;
+
+app.get("/receivings/open-lines", async (req, res) => {
+  try {
+    const rawSearch = req.query.search ?? "";
+
+    if (typeof rawSearch !== "string" || rawSearch.length > MAX_OPEN_LINES_SEARCH_LENGTH) {
+      return res.status(400).json({
+        error: `search must be text of at most ${MAX_OPEN_LINES_SEARCH_LENGTH} characters`,
+      });
+    }
+
+    const search = rawSearch.trim();
+    const contains = { contains: search, mode: "insensitive" } as const;
+
+    const purchaseOrders = await prisma.purchaseOrder.findMany({
+      where: {
+        status: { in: RECEIVABLE_PURCHASE_ORDER_STATUSES },
+        ...(search
+          ? {
+              OR: [
+                { poNumber: contains },
+                { items: { some: { product: { articleNumber: contains } } } },
+              ],
+            }
+          : {}),
+      },
+      include: {
+        supplier: true,
+        items: { include: { product: true }, orderBy: { id: "asc" } },
+      },
+      orderBy: [{ expectedDeliveryDate: "asc" }, { poNumber: "asc" }],
+    });
+
+    const needle = search.toLowerCase();
+    const matches = (value: string) => value.toLowerCase().includes(needle);
+
+    const lines = purchaseOrders.flatMap((purchaseOrder) =>
+      purchaseOrder.items
+        .filter(
+          (item) =>
+            !search || matches(purchaseOrder.poNumber) || matches(item.product.articleNumber),
+        )
+        .map((item) => ({ purchaseOrder, item })),
+    );
+
+    const receivedTotals = await loadReceivedTotals(lines.map(({ item }) => item.id));
+
+    res.json(
+      lines.map(({ purchaseOrder, item }) => {
+        const previouslyReceived = receivedTotals.get(item.id) ?? 0;
+
+        return {
+          purchaseOrderItemId: item.id,
+          purchaseOrderId: purchaseOrder.id,
+          poNumber: purchaseOrder.poNumber,
+          purchaseOrderStatus: purchaseOrder.status,
+          expectedDeliveryDate: purchaseOrder.expectedDeliveryDate,
+          supplierName: purchaseOrder.supplier.name,
+          articleNumber: item.product.articleNumber,
+          productName: item.product.name,
+          quantityOrdered: item.quantityOrdered,
+          previouslyReceived,
+          quantityExpected: outstandingQuantity(item.quantityOrdered, previouslyReceived),
+          totalDifference: previouslyReceived - item.quantityOrdered,
+        };
+      }),
+    );
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      error: "Failed to fetch open purchase order lines",
+    });
+  }
+});
+
 // Get end-of-day receiving report
 app.get("/receivings/report", async (req, res) => {
   try {
     const date = String(req.query.date ?? "");
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    // A warehouse day: midnight to midnight Europe/Copenhagen time.
+    const day = warehouseDayRange(date);
+
+    if (!day) {
       return res.status(400).json({
         error: "Valid date is required in YYYY-MM-DD format",
       });
     }
 
-    const startDate = new Date(`${date}T00:00:00.000Z`);
-    const endDate = new Date(`${date}T23:59:59.999Z`);
-
     const receivings = await prisma.receiving.findMany({
       where: {
         receivedAt: {
-          gte: startDate,
-          lte: endDate,
+          gte: day.start,
+          lt: day.end,
         },
       },
       include: {
@@ -988,6 +1118,7 @@ app.get("/receivings/report", async (req, res) => {
             supplier: true,
           },
         },
+        receivedBy: RECEIVED_BY_SELECT,
         items: {
           include: {
             purchaseOrderItem: {
@@ -998,74 +1129,96 @@ app.get("/receivings/report", async (req, res) => {
           },
         },
       },
-      orderBy: {
-        receivedAt: "asc",
-      },
+      orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
     });
 
-    const allPreviousReceivings = await prisma.receiving.findMany({
-      where: {
-        receivedAt: {
-          lt: startDate,
-        },
-      },
-      include: {
-        items: true,
-      },
-    });
+    const figures = await loadDeliveryFigures(prisma, [
+      ...new Set(receivings.flatMap((r) => r.items.map((item) => item.purchaseOrderItemId))),
+    ]);
 
-    const previousReceivedByItem = new Map<number, number>();
-
-    for (const receiving of allPreviousReceivings) {
-      for (const item of receiving.items) {
-        const currentQuantity =
-          previousReceivedByItem.get(item.purchaseOrderItemId) ?? 0;
-
-        previousReceivedByItem.set(
-          item.purchaseOrderItemId,
-          currentQuantity + item.quantityReceived,
-        );
-      }
-    }
-
+    // One row per delivered PO line. Field meanings:
+    //   quantityExpected / remainingQuantity  outstanding before this delivery
+    //                                         (remainingQuantity is kept for
+    //                                         existing report exports)
+    //   difference       quantityReceived - quantityExpected
+    //   totalDifference  total delivered on the line so far - quantityOrdered
     const reportRows = receivings.flatMap((receiving) =>
       receiving.items.map((item) => {
-        const quantityOrdered = item.purchaseOrderItem.quantityOrdered;
-
-        const previouslyReceived =
-          previousReceivedByItem.get(item.purchaseOrderItemId) ?? 0;
-
-        const remainingQuantity = Math.max(
-          quantityOrdered - previouslyReceived,
-          0,
-        );
-
-        const difference = item.quantityReceived - remainingQuantity;
-
-        const totalReceived = previouslyReceived + item.quantityReceived;
-
-        previousReceivedByItem.set(item.purchaseOrderItemId, totalReceived);
+        const figure = figures.get(item.id)!;
 
         return {
+          day: warehouseDate(receiving.receivedAt),
           receivingId: receiving.id,
           receivedAt: receiving.receivedAt,
+          receivedBy: receiving.receivedBy?.email ?? null,
           purchaseOrderId: receiving.purchaseOrderId,
           poNumber: receiving.purchaseOrder.poNumber,
           supplier: receiving.purchaseOrder.supplier.name,
           purchaseOrderItemId: item.purchaseOrderItemId,
           articleNumber: item.purchaseOrderItem.product.articleNumber,
           product: item.purchaseOrderItem.product.name,
-          quantityOrdered,
-          previouslyReceived,
+          quantityOrdered: item.purchaseOrderItem.quantityOrdered,
+          previouslyReceived: figure.previouslyReceived,
+          quantityExpected: figure.quantityExpected,
           quantityReceived: item.quantityReceived,
-          remainingQuantity,
-          difference,
+          remainingQuantity: figure.quantityExpected,
+          difference: figure.difference,
+          totalReceived: figure.totalReceived,
+          totalDifference: figure.totalDifference,
           reasonCode: item.reasonCode,
           actionStatus: item.actionStatus,
           epCount: receiving.epCount,
         };
       }),
     );
+
+    // Lines expected on this day that have no delivery entered on this day.
+    // These are "not entered", which is different from a line entered as 0
+    // delivered (that one is a row above). Expected delivery dates are stored
+    // as calendar dates (midnight UTC), as the purchase order pages show them.
+    const receivedTodayLineIds = new Set(reportRows.map((row) => row.purchaseOrderItemId));
+    const expectedDayStart = new Date(`${date}T00:00:00.000Z`);
+    const expectedDayEnd = new Date(expectedDayStart.getTime() + 24 * 60 * 60 * 1000);
+
+    const expectedPurchaseOrders = await prisma.purchaseOrder.findMany({
+      where: {
+        status: { in: RECEIVABLE_PURCHASE_ORDER_STATUSES },
+        expectedDeliveryDate: { gte: expectedDayStart, lt: expectedDayEnd },
+      },
+      include: {
+        supplier: true,
+        items: { include: { product: true }, orderBy: { id: "asc" } },
+      },
+      orderBy: { poNumber: "asc" },
+    });
+
+    const receivedTotals = await loadReceivedTotals(
+      expectedPurchaseOrders.flatMap((po) => po.items.map((item) => item.id)),
+    );
+
+    const notReceived = expectedPurchaseOrders.flatMap((purchaseOrder) =>
+      purchaseOrder.items
+        .map((item) => {
+          const previouslyReceived = receivedTotals.get(item.id) ?? 0;
+
+          return {
+            purchaseOrderId: purchaseOrder.id,
+            poNumber: purchaseOrder.poNumber,
+            supplier: purchaseOrder.supplier.name,
+            expectedDeliveryDate: purchaseOrder.expectedDeliveryDate,
+            purchaseOrderItemId: item.id,
+            articleNumber: item.product.articleNumber,
+            product: item.product.name,
+            quantityOrdered: item.quantityOrdered,
+            previouslyReceived,
+            quantityExpected: outstandingQuantity(item.quantityOrdered, previouslyReceived),
+          };
+        })
+        .filter(
+          (line) => line.quantityExpected > 0 && !receivedTodayLineIds.has(line.purchaseOrderItemId),
+        ),
+    );
+
     const totalPurchaseOrders = new Set(
       reportRows.map((row) => row.purchaseOrderId),
     ).size;
@@ -1077,8 +1230,9 @@ app.get("/receivings/report", async (req, res) => {
       0,
     );
 
+    // Empty EP Kasser values (null) count as nothing.
     const totalEpKasser = receivings.reduce(
-      (total, receiving) => total + receiving.epCount,
+      (total, receiving) => total + (receiving.epCount ?? 0),
       0,
     );
 
@@ -1088,14 +1242,17 @@ app.get("/receivings/report", async (req, res) => {
 
     return res.status(200).json({
       date,
+      timeZone: WAREHOUSE_TIME_ZONE,
       summary: {
         totalPurchaseOrders,
         totalItems,
         totalDelivered,
         totalEpKasser,
         totalDiscrepancies,
+        totalNotReceived: notReceived.length,
       },
       rows: reportRows,
+      notReceived,
     });
   } catch (error) {
     console.error(error);
@@ -1127,6 +1284,7 @@ app.get("/receivings/:id", async (req, res) => {
             supplier: true,
           },
         },
+        receivedBy: RECEIVED_BY_SELECT,
         items: {
           include: {
             purchaseOrderItem: {
@@ -1145,12 +1303,18 @@ app.get("/receivings/:id", async (req, res) => {
       });
     }
 
+    // Uses each line's full history, so a later delivery's difference is
+    // measured against what was still outstanding, not the whole order.
+    const figures = await loadDeliveryFigures(
+      prisma,
+      receiving.items.map((item) => item.purchaseOrderItemId),
+    );
+
     const response = {
       ...receiving,
       items: receiving.items.map((item) => ({
         ...item,
-        difference:
-          item.quantityReceived - item.purchaseOrderItem.quantityOrdered,
+        ...figures.get(item.id),
       })),
     };
 

@@ -9,9 +9,43 @@ export type CreateReceivingItem = {
 
 export type CreateReceivingRequest = {
   purchaseOrderId: number;
-  epCount: number;
+  // EP Kasser. null when the employee left it empty (never sent as 0).
+  epCount: number | null;
   items: CreateReceivingItem[];
 };
+
+// One line of GET /receivings/open-lines: an open PO line with what has been
+// delivered so far added up on the server.
+export type OpenLine = {
+  purchaseOrderItemId: number;
+  purchaseOrderId: number;
+  poNumber: string;
+  purchaseOrderStatus: string;
+  expectedDeliveryDate: string | null;
+  supplierName: string;
+  articleNumber: string;
+  productName: string;
+  quantityOrdered: number;
+  previouslyReceived: number;
+  // Outstanding before the next delivery: max(ordered - received so far, 0).
+  quantityExpected: number;
+  // Received so far minus ordered.
+  totalDifference: number;
+};
+
+// Open lines of all receivable POs, or only those whose PO number or article
+// number contains `search` (case-insensitive; at most 100 characters).
+export async function getOpenLines(search = ""): Promise<OpenLine[]> {
+  const query = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
+  const response = await apiFetch(`/receivings/open-lines${query}`);
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => null);
+    throw new Error(errorData?.error || "Failed to fetch open purchase order lines");
+  }
+
+  return response.json();
+}
 
 // Exact error text of the API's 503 for POST /receivings when its
 // transaction could not run and was rolled back. Must match the backend.
