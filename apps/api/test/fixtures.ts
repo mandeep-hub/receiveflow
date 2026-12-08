@@ -27,7 +27,14 @@ export type TrackedRecords = {
 export function createTracker(): TrackedRecords {
   const tag = `TEST-RCV-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
 
-  return { tag, supplierIds: [], productIds: [], purchaseOrderIds: [], receivingIds: [], userIds: [] };
+  return {
+    tag,
+    supplierIds: [],
+    productIds: [],
+    purchaseOrderIds: [],
+    receivingIds: [],
+    userIds: [],
+  };
 }
 
 // Test users have emails starting with this run's tag (lower-cased) on the
@@ -59,7 +66,10 @@ export async function createTestUser(
 }
 
 // Logs in through the API and returns what an authenticated request needs.
-export async function loginAs(baseUrl: string, user: { email: string; password: string }) {
+export async function loginAs(
+  baseUrl: string,
+  user: { email: string; password: string },
+) {
   const response = await fetch(`${baseUrl}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -77,7 +87,11 @@ export async function loginAs(baseUrl: string, user: { email: string; password: 
     throw new Error("[test login] no session cookie was set");
   }
 
-  return { cookie, token: cookie.slice(cookie.indexOf("=") + 1), csrfToken: body.csrfToken };
+  return {
+    cookie,
+    token: cookie.slice(cookie.indexOf("=") + 1),
+    csrfToken: body.csrfToken,
+  };
 }
 
 export type TestSession = Awaited<ReturnType<typeof loginAs>>;
@@ -89,15 +103,26 @@ export function authHeaders(session: TestSession): Record<string, string> {
 }
 
 // Records a receiving the API created, so cleanup knows it belongs to this run.
-export function trackReceiving(tracker: TrackedRecords, response: { status: number; body: any }) {
+export function trackReceiving(
+  tracker: TrackedRecords,
+  response: { status: number; body: any },
+) {
   if (response.status === 201 && Number.isInteger(response.body?.id)) {
     tracker.receivingIds.push(response.body.id);
   }
 }
 
-export async function createSupplier(db: TestDatabase, tracker: TrackedRecords) {
+// `suffix` gives a run more than one supplier or product.
+export async function createSupplier(
+  db: TestDatabase,
+  tracker: TrackedRecords,
+  options: { suffix?: string; active?: boolean } = {},
+) {
+  const code = options.suffix
+    ? `${tracker.tag}-${options.suffix}`
+    : tracker.tag;
   const supplier = await db.supplier.create({
-    data: { code: tracker.tag, name: `${tracker.tag} Supplier` },
+    data: { code, name: `${code} Supplier`, active: options.active ?? true },
   });
   tracker.supplierIds.push(supplier.id);
 
@@ -109,14 +134,26 @@ function productArticleNumber(tag: string, suffix?: string) {
   return suffix ? `${tag}-${suffix}` : tag;
 }
 
-function isTaggedArticleNumber(articleNumber: string, tag: string) {
-  return articleNumber === tag || articleNumber.startsWith(`${tag}-`);
-}
+export async function createProduct(
+  db: TestDatabase,
+  tracker: TrackedRecords,
+  suffixOrOptions: string | { suffix?: string; active?: boolean } = {},
+) {
+  const options =
+    typeof suffixOrOptions === "string"
+      ? { suffix: suffixOrOptions }
+      : suffixOrOptions;
 
-export async function createProduct(db: TestDatabase, tracker: TrackedRecords, suffix?: string) {
+  const articleNumber = productArticleNumber(tracker.tag, options.suffix);
+
   const product = await db.product.create({
-    data: { articleNumber: productArticleNumber(tracker.tag, suffix), name: `${tracker.tag} Product` },
+    data: {
+      articleNumber,
+      name: `${articleNumber} Product`,
+      active: options.active ?? true,
+    },
   });
+
   tracker.productIds.push(product.id);
 
   return product;
@@ -152,10 +189,15 @@ export async function createPurchaseOrder(
       orderDate: new Date(),
       supplierId: options.supplierId,
       ...(options.status ? { status: options.status } : {}),
-      ...(options.expectedDeliveryDate ? { expectedDeliveryDate: options.expectedDeliveryDate } : {}),
+      ...(options.expectedDeliveryDate
+        ? { expectedDeliveryDate: options.expectedDeliveryDate }
+        : {}),
       items: {
         create: [
-          { productId: options.productId, quantityOrdered: options.quantityOrdered },
+          {
+            productId: options.productId,
+            quantityOrdered: options.quantityOrdered,
+          },
           ...(options.extraItems ?? []),
         ],
       },
@@ -182,12 +224,28 @@ function stop(reason: string): never {
   throw new Error(`[test cleanup] Nothing deleted: ${reason}`);
 }
 
-export async function cleanupTrackedRecords(db: TestDatabase, tracker: TrackedRecords) {
-  const { tag, supplierIds, productIds, purchaseOrderIds, receivingIds, userIds } = tracker;
+export async function cleanupTrackedRecords(
+  db: TestDatabase,
+  tracker: TrackedRecords,
+) {
+  const {
+    tag,
+    supplierIds,
+    productIds,
+    purchaseOrderIds,
+    receivingIds,
+    userIds,
+  } = tracker;
 
   if (!TAG_PATTERN.test(tag)) {
     stop("the run tag has an unexpected format");
   }
+
+  const isTagged = (value: string) =>
+    value === tag || value.startsWith(`${tag}-`);
+  const taggedWhere = (field: "code" | "articleNumber") => ({
+    OR: [{ [field]: tag }, { [field]: { startsWith: `${tag}-` } }],
+  });
 
   if (
     supplierIds.length +
@@ -200,159 +258,222 @@ export async function cleanupTrackedRecords(db: TestDatabase, tracker: TrackedRe
     return { deleted: "nothing to clean up" };
   }
 
-  return db.$transaction(async (tx) => {
-    // 0. Every tracked user must still exist and carry this run's tag. Their
-    //    sessions were all created by this run's logins.
-    const users = await tx.user.findMany({ where: { id: { in: userIds } } });
-    if (
-      users.length !== userIds.length ||
-      users.some(
-        (u) => !u.email.startsWith(userEmailPrefix(tag)) || !u.email.endsWith("@example.invalid"),
-      )
-    ) {
-      stop("a tracked user is missing or not tagged for this run");
-    }
-
-    const sessionCount = await tx.session.count({ where: { userId: { in: userIds } } });
-
-    // 1. Every tracked row must still exist and carry this run's tag.
-    const suppliers = await tx.supplier.findMany({ where: { id: { in: supplierIds } } });
-    if (suppliers.length !== supplierIds.length || suppliers.some((s) => s.code !== tag)) {
-      stop("a tracked supplier is missing or not tagged for this run");
-    }
-
-    const products = await tx.product.findMany({ where: { id: { in: productIds } } });
-    if (
-      products.length !== productIds.length ||
-      products.some((p) => !isTaggedArticleNumber(p.articleNumber, tag))
-    ) {
-      stop("a tracked product is missing or not tagged for this run");
-    }
-
-    const purchaseOrders = await tx.purchaseOrder.findMany({
-      where: { id: { in: purchaseOrderIds } },
-    });
-    if (
-      purchaseOrders.length !== purchaseOrderIds.length ||
-      purchaseOrders.some(
-        (po) => !po.poNumber.startsWith(`${tag}-`) || !supplierIds.includes(po.supplierId),
-      )
-    ) {
-      stop("a tracked purchase order is missing or not tagged for this run");
-    }
-
-    // 2. The receivings on our purchase orders must be exactly the tracked ones.
-    const receivings = await tx.receiving.findMany({
-      where: { purchaseOrderId: { in: purchaseOrderIds } },
-      select: { id: true },
-    });
-    if (!sameIds(receivings.map((r) => r.id), receivingIds)) {
-      stop("the receivings on the test purchase orders don't match the tracked list");
-    }
-
-    const trackedReceivings = await tx.receiving.findMany({
-      where: { id: { in: receivingIds } },
-      select: { id: true, purchaseOrderId: true },
-    });
-    if (
-      trackedReceivings.length !== receivingIds.length ||
-      trackedReceivings.some((r) => !purchaseOrderIds.includes(r.purchaseOrderId))
-    ) {
-      stop("a tracked receiving doesn't belong to a test purchase order");
-    }
-
-    // 3. Nothing outside this run may depend on the rows we are about to delete.
-    const purchaseOrderItems = await tx.purchaseOrderItem.findMany({
-      where: { purchaseOrderId: { in: purchaseOrderIds } },
-      select: { id: true, productId: true },
-    });
-    const purchaseOrderItemIds = purchaseOrderItems.map((item) => item.id);
-
-    if (purchaseOrderItems.some((item) => !productIds.includes(item.productId))) {
-      stop("a test purchase order has an item for a product outside this run");
-    }
-
-    const [foreignReceivingItems, foreignProductUses, foreignSupplierUses] = await Promise.all([
-      tx.receivingItem.count({
-        where: {
-          purchaseOrderItemId: { in: purchaseOrderItemIds },
-          receivingId: { notIn: receivingIds },
-        },
-      }),
-      tx.purchaseOrderItem.count({
-        where: { productId: { in: productIds }, purchaseOrderId: { notIn: purchaseOrderIds } },
-      }),
-      tx.purchaseOrder.count({
-        where: { supplierId: { in: supplierIds }, id: { notIn: purchaseOrderIds } },
-      }),
-    ]);
-    if (foreignReceivingItems + foreignProductUses + foreignSupplierUses !== 0) {
-      stop("records outside this run refer to the test records");
-    }
-
-    const receivingItemCount = await tx.receivingItem.count({
-      where: { receivingId: { in: receivingIds } },
-    });
-
-    // 4. Delete by exact id, children before parents, checking every count.
-    const expectCount = (label: string, actual: number, expected: number) => {
-      if (actual !== expected) {
-        stop(`expected to delete ${expected} ${label}, matched ${actual}`);
+  return db.$transaction(
+    async (tx) => {
+      // 0. Every tracked user must still exist and carry this run's tag. Their
+      //    sessions were all created by this run's logins.
+      const users = await tx.user.findMany({ where: { id: { in: userIds } } });
+      if (
+        users.length !== userIds.length ||
+        users.some(
+          (u) =>
+            !u.email.startsWith(userEmailPrefix(tag)) ||
+            !u.email.endsWith("@example.invalid"),
+        )
+      ) {
+        stop("a tracked user is missing or not tagged for this run");
       }
-    };
 
-    const deletedReceivingItems = await tx.receivingItem.deleteMany({
-      where: { receivingId: { in: receivingIds } },
-    });
-    expectCount("receiving items", deletedReceivingItems.count, receivingItemCount);
+      const sessionCount = await tx.session.count({
+        where: { userId: { in: userIds } },
+      });
 
-    const deletedReceivings = await tx.receiving.deleteMany({
-      where: { id: { in: receivingIds }, purchaseOrderId: { in: purchaseOrderIds } },
-    });
-    expectCount("receivings", deletedReceivings.count, receivingIds.length);
+      // 1. Every tracked row must still exist and carry this run's tag.
+      const suppliers = await tx.supplier.findMany({
+        where: { id: { in: supplierIds } },
+      });
+      if (
+        suppliers.length !== supplierIds.length ||
+        suppliers.some((s) => !isTagged(s.code))
+      ) {
+        stop("a tracked supplier is missing or not tagged for this run");
+      }
 
-    const deletedItems = await tx.purchaseOrderItem.deleteMany({
-      where: { id: { in: purchaseOrderItemIds }, purchaseOrderId: { in: purchaseOrderIds } },
-    });
-    expectCount("purchase order items", deletedItems.count, purchaseOrderItemIds.length);
+      const products = await tx.product.findMany({
+        where: { id: { in: productIds } },
+      });
 
-    const deletedPurchaseOrders = await tx.purchaseOrder.deleteMany({
-      where: { id: { in: purchaseOrderIds }, poNumber: { startsWith: `${tag}-` } },
-    });
-    expectCount("purchase orders", deletedPurchaseOrders.count, purchaseOrderIds.length);
+      if (
+        products.length !== productIds.length ||
+        products.some((p) => !isTagged(p.articleNumber))
+      ) {
+        stop("a tracked product is missing or not tagged for this run");
+      }
 
-    const deletedProducts = await tx.product.deleteMany({
-      where: {
-        id: { in: productIds },
-        OR: [{ articleNumber: tag }, { articleNumber: { startsWith: `${tag}-` } }],
-      },
-    });
-    expectCount("products", deletedProducts.count, productIds.length);
+      const purchaseOrders = await tx.purchaseOrder.findMany({
+        where: { id: { in: purchaseOrderIds } },
+      });
+      if (
+        purchaseOrders.length !== purchaseOrderIds.length ||
+        purchaseOrders.some(
+          (po) =>
+            !po.poNumber.startsWith(`${tag}-`) ||
+            !supplierIds.includes(po.supplierId),
+        )
+      ) {
+        stop("a tracked purchase order is missing or not tagged for this run");
+      }
 
-    const deletedSuppliers = await tx.supplier.deleteMany({
-      where: { id: { in: supplierIds }, code: tag },
-    });
-    expectCount("suppliers", deletedSuppliers.count, supplierIds.length);
+      // 2. The receivings on our purchase orders must be exactly the tracked ones.
+      const receivings = await tx.receiving.findMany({
+        where: { purchaseOrderId: { in: purchaseOrderIds } },
+        select: { id: true },
+      });
+      if (
+        !sameIds(
+          receivings.map((r) => r.id),
+          receivingIds,
+        )
+      ) {
+        stop(
+          "the receivings on the test purchase orders don't match the tracked list",
+        );
+      }
 
-    const deletedSessions = await tx.session.deleteMany({ where: { userId: { in: userIds } } });
-    expectCount("sessions", deletedSessions.count, sessionCount);
+      const trackedReceivings = await tx.receiving.findMany({
+        where: { id: { in: receivingIds } },
+        select: { id: true, purchaseOrderId: true },
+      });
+      if (
+        trackedReceivings.length !== receivingIds.length ||
+        trackedReceivings.some(
+          (r) => !purchaseOrderIds.includes(r.purchaseOrderId),
+        )
+      ) {
+        stop("a tracked receiving doesn't belong to a test purchase order");
+      }
 
-    const deletedUsers = await tx.user.deleteMany({
-      where: { id: { in: userIds }, email: { startsWith: userEmailPrefix(tag) } },
-    });
-    expectCount("users", deletedUsers.count, userIds.length);
+      // 3. Nothing outside this run may depend on the rows we are about to delete.
+      const purchaseOrderItems = await tx.purchaseOrderItem.findMany({
+        where: { purchaseOrderId: { in: purchaseOrderIds } },
+        select: { id: true, productId: true },
+      });
+      const purchaseOrderItemIds = purchaseOrderItems.map((item) => item.id);
 
-    return {
-      deleted: {
-        receivingItems: deletedReceivingItems.count,
-        receivings: deletedReceivings.count,
-        purchaseOrderItems: deletedItems.count,
-        purchaseOrders: deletedPurchaseOrders.count,
-        products: deletedProducts.count,
-        suppliers: deletedSuppliers.count,
-        sessions: deletedSessions.count,
-        users: deletedUsers.count,
-      },
-    };
-  }, { timeout: 15_000 });
+      if (
+        purchaseOrderItems.some((item) => !productIds.includes(item.productId))
+      ) {
+        stop(
+          "a test purchase order has an item for a product outside this run",
+        );
+      }
+
+      const [foreignReceivingItems, foreignProductUses, foreignSupplierUses] =
+        await Promise.all([
+          tx.receivingItem.count({
+            where: {
+              purchaseOrderItemId: { in: purchaseOrderItemIds },
+              receivingId: { notIn: receivingIds },
+            },
+          }),
+          tx.purchaseOrderItem.count({
+            where: {
+              productId: { in: productIds },
+              purchaseOrderId: { notIn: purchaseOrderIds },
+            },
+          }),
+          tx.purchaseOrder.count({
+            where: {
+              supplierId: { in: supplierIds },
+              id: { notIn: purchaseOrderIds },
+            },
+          }),
+        ]);
+      if (
+        foreignReceivingItems + foreignProductUses + foreignSupplierUses !==
+        0
+      ) {
+        stop("records outside this run refer to the test records");
+      }
+
+      const receivingItemCount = await tx.receivingItem.count({
+        where: { receivingId: { in: receivingIds } },
+      });
+
+      // 4. Delete by exact id, children before parents, checking every count.
+      const expectCount = (label: string, actual: number, expected: number) => {
+        if (actual !== expected) {
+          stop(`expected to delete ${expected} ${label}, matched ${actual}`);
+        }
+      };
+
+      const deletedReceivingItems = await tx.receivingItem.deleteMany({
+        where: { receivingId: { in: receivingIds } },
+      });
+      expectCount(
+        "receiving items",
+        deletedReceivingItems.count,
+        receivingItemCount,
+      );
+
+      const deletedReceivings = await tx.receiving.deleteMany({
+        where: {
+          id: { in: receivingIds },
+          purchaseOrderId: { in: purchaseOrderIds },
+        },
+      });
+      expectCount("receivings", deletedReceivings.count, receivingIds.length);
+
+      const deletedItems = await tx.purchaseOrderItem.deleteMany({
+        where: {
+          id: { in: purchaseOrderItemIds },
+          purchaseOrderId: { in: purchaseOrderIds },
+        },
+      });
+      expectCount(
+        "purchase order items",
+        deletedItems.count,
+        purchaseOrderItemIds.length,
+      );
+
+      const deletedPurchaseOrders = await tx.purchaseOrder.deleteMany({
+        where: {
+          id: { in: purchaseOrderIds },
+          poNumber: { startsWith: `${tag}-` },
+        },
+      });
+      expectCount(
+        "purchase orders",
+        deletedPurchaseOrders.count,
+        purchaseOrderIds.length,
+      );
+
+      const deletedProducts = await tx.product.deleteMany({
+        where: { id: { in: productIds }, ...taggedWhere("articleNumber") },
+      });
+      expectCount("products", deletedProducts.count, productIds.length);
+
+      const deletedSuppliers = await tx.supplier.deleteMany({
+        where: { id: { in: supplierIds }, ...taggedWhere("code") },
+      });
+      expectCount("suppliers", deletedSuppliers.count, supplierIds.length);
+
+      const deletedSessions = await tx.session.deleteMany({
+        where: { userId: { in: userIds } },
+      });
+      expectCount("sessions", deletedSessions.count, sessionCount);
+
+      const deletedUsers = await tx.user.deleteMany({
+        where: {
+          id: { in: userIds },
+          email: { startsWith: userEmailPrefix(tag) },
+        },
+      });
+      expectCount("users", deletedUsers.count, userIds.length);
+
+      return {
+        deleted: {
+          receivingItems: deletedReceivingItems.count,
+          receivings: deletedReceivings.count,
+          purchaseOrderItems: deletedItems.count,
+          purchaseOrders: deletedPurchaseOrders.count,
+          products: deletedProducts.count,
+          suppliers: deletedSuppliers.count,
+          sessions: deletedSessions.count,
+          users: deletedUsers.count,
+        },
+      };
+    },
+    { timeout: 15_000 },
+  );
 }

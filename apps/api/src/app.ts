@@ -19,12 +19,23 @@ import {
   deliveryFiguresByItem,
   outstandingQuantity,
 } from "./receiving/quantities.js";
+
 import { parseEpCount, validateReceivingLine } from "./receiving/rules.js";
+
 import {
   WAREHOUSE_TIME_ZONE,
   warehouseDate,
   warehouseDayRange,
 } from "./receiving/warehouseDay.js";
+
+import {
+  ImportConflictError,
+  importPurchaseOrders,
+  ImportRejectedError,
+  validatePurchaseOrderImport,
+} from "./purchaseOrders/excelImport.js";
+
+import { ImportRequestError } from "./purchaseOrders/importRows.js";
 
 const authConfig = loadAuthConfig();
 const auth = createAuth({ store: prismaAuthStore, config: authConfig });
@@ -39,6 +50,31 @@ if (authConfig.trustProxyHops > 0) {
 }
 
 app.use(cors(auth.corsOptions));
+// A full 500-row import is larger than the default 100 KB body limit. Must come
+// before the general parser, which then leaves the parsed body alone. A body it
+// can't read gets a fixed JSON reply, never the parser's message or a stack trace.
+const sendImportBodyError: express.ErrorRequestHandler = (
+  error,
+  _req,
+  res,
+  _next,
+) => {
+  if (error?.type === "entity.too.large") {
+    return res
+      .status(413)
+      .json({ error: "The request is too large to import" });
+  }
+
+  return res
+    .status(400)
+    .json({ error: "The request could not be read as JSON" });
+};
+
+app.use(
+  "/purchase-orders/import",
+  express.json({ limit: "256kb" }),
+  sendImportBodyError,
+);
 app.use(express.json());
 
 app.get("/", (req, res) => {
@@ -430,6 +466,49 @@ app.post("/purchase-orders", requireAdmin, async (req, res) => {
 
 //Get purchase order
 
+//Excel purchase order import (ADMIN only)
+
+// Logs only an error code: a database error's message can quote the query.
+function sendImportError(
+  res: express.Response,
+  error: unknown,
+  message: string,
+) {
+  if (error instanceof ImportRequestError) {
+    return res.status(400).json({ error: error.message });
+  }
+
+  if (error instanceof ImportRejectedError) {
+    return res.status(422).json({ error: error.message, errors: error.errors });
+  }
+
+  if (error instanceof ImportConflictError) {
+    return res.status(409).json({ error: error.message });
+  }
+
+  console.error(
+    `[purchase order import] ${message} (code ${(error as { code?: unknown } | null)?.code ?? "unknown"})`,
+  );
+
+  return res.status(500).json({ error: message });
+}
+
+app.post("/purchase-orders/import/validate", requireAdmin, async (req, res) => {
+  try {
+    res.json(await validatePurchaseOrderImport(prisma, req.body));
+  } catch (error) {
+    sendImportError(res, error, "Failed to validate purchase orders");
+  }
+});
+
+app.post("/purchase-orders/import", requireAdmin, async (req, res) => {
+  try {
+    res.status(201).json(await importPurchaseOrders(prisma, req.body));
+  } catch (error) {
+    sendImportError(res, error, "Failed to import purchase orders");
+  }
+});
+
 app.get("/purchase-orders", async (req, res) => {
   try {
     const purchaseOrders = await prisma.purchaseOrder.findMany({
@@ -503,10 +582,16 @@ app.get("/purchase-orders/:id", async (req, res) => {
 // src/receiving/ (rules.ts, quantities.ts) so every endpoint uses the same
 // rules.
 
-const RECEIVABLE_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = ["OPEN", "PARTIALLY_RECEIVED"];
+const RECEIVABLE_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = [
+  "OPEN",
+  "PARTIALLY_RECEIVED",
+];
 
 // Set deliberately; received quantities must not override them.
-const FIXED_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = ["DRAFT", "CANCELLED"];
+const FIXED_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = [
+  "DRAFT",
+  "CANCELLED",
+];
 
 // Only these user fields are ever returned with a receiving (never the
 // password hash).
@@ -537,7 +622,10 @@ async function loadDeliveryFigures(
   });
 
   const quantityOrderedByLine = new Map(
-    history.map((item) => [item.purchaseOrderItemId, item.purchaseOrderItem.quantityOrdered]),
+    history.map((item) => [
+      item.purchaseOrderItemId,
+      item.purchaseOrderItem.quantityOrdered,
+    ]),
   );
 
   return deliveryFiguresByItem(history, quantityOrderedByLine);
@@ -892,64 +980,68 @@ app.post("/receivings", async (req, res) => {
     });
   }
 });
-app.post("/purchase-orders/:id/recalculate-status", requireAdmin, async (req, res) => {
-  try {
-    const purchaseOrderId = Number(req.params.id);
+app.post(
+  "/purchase-orders/:id/recalculate-status",
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const purchaseOrderId = Number(req.params.id);
 
-    if (!Number.isInteger(purchaseOrderId) || purchaseOrderId <= 0) {
-      return res.status(400).json({
-        error: "Valid purchase order id is required",
-      });
-    }
-
-    // Lock the PO first so the recalculation can't interleave with a
-    // receiving transaction and write a stale status.
-    const status = await prisma.$transaction(
-      async (tx) => {
-        if (!(await lockPurchaseOrder(tx, purchaseOrderId))) {
-          throw new HttpError(404, "Purchase order not found");
-        }
-
-        await updatePurchaseOrderStatus(tx, purchaseOrderId);
-
-        const updatedPurchaseOrder = await tx.purchaseOrder.findUnique({
-          where: {
-            id: purchaseOrderId,
-          },
+      if (!Number.isInteger(purchaseOrderId) || purchaseOrderId <= 0) {
+        return res.status(400).json({
+          error: "Valid purchase order id is required",
         });
+      }
 
-        return updatedPurchaseOrder?.status;
-      },
-      {
-        maxWait: 5000,
-        timeout: 10000,
-      },
-    );
+      // Lock the PO first so the recalculation can't interleave with a
+      // receiving transaction and write a stale status.
+      const status = await prisma.$transaction(
+        async (tx) => {
+          if (!(await lockPurchaseOrder(tx, purchaseOrderId))) {
+            throw new HttpError(404, "Purchase order not found");
+          }
 
-    return res.status(200).json({
-      message: "Purchase order status recalculated",
-      status,
-    });
-  } catch (error: any) {
-    if (error instanceof HttpError) {
-      return res.status(error.status).json({
-        error: error.message,
+          await updatePurchaseOrderStatus(tx, purchaseOrderId);
+
+          const updatedPurchaseOrder = await tx.purchaseOrder.findUnique({
+            where: {
+              id: purchaseOrderId,
+            },
+          });
+
+          return updatedPurchaseOrder?.status;
+        },
+        {
+          maxWait: 5000,
+          timeout: 10000,
+        },
+      );
+
+      return res.status(200).json({
+        message: "Purchase order status recalculated",
+        status,
+      });
+    } catch (error: any) {
+      if (error instanceof HttpError) {
+        return res.status(error.status).json({
+          error: error.message,
+        });
+      }
+
+      console.error(error);
+
+      if (error.code === "P2028") {
+        return res.status(503).json({
+          error: "Purchase order is busy, please try again",
+        });
+      }
+
+      return res.status(500).json({
+        error: "Failed to recalculate purchase order status",
       });
     }
-
-    console.error(error);
-
-    if (error.code === "P2028") {
-      return res.status(503).json({
-        error: "Purchase order is busy, please try again",
-      });
-    }
-
-    return res.status(500).json({
-      error: "Failed to recalculate purchase order status",
-    });
-  }
-});
+  },
+);
 
 // Get receiving records
 
@@ -987,7 +1079,12 @@ app.get("/receivings", async (req, res) => {
     const allItems = receivings.flatMap((receiving) => receiving.items);
     const figures = deliveryFiguresByItem(
       allItems,
-      new Map(allItems.map((item) => [item.purchaseOrderItemId, item.purchaseOrderItem.quantityOrdered])),
+      new Map(
+        allItems.map((item) => [
+          item.purchaseOrderItemId,
+          item.purchaseOrderItem.quantityOrdered,
+        ]),
+      ),
     );
 
     const response = receivings.map((receiving) => ({
@@ -1020,7 +1117,10 @@ app.get("/receivings/open-lines", async (req, res) => {
   try {
     const rawSearch = req.query.search ?? "";
 
-    if (typeof rawSearch !== "string" || rawSearch.length > MAX_OPEN_LINES_SEARCH_LENGTH) {
+    if (
+      typeof rawSearch !== "string" ||
+      rawSearch.length > MAX_OPEN_LINES_SEARCH_LENGTH
+    ) {
       return res.status(400).json({
         error: `search must be text of at most ${MAX_OPEN_LINES_SEARCH_LENGTH} characters`,
       });
@@ -1055,12 +1155,16 @@ app.get("/receivings/open-lines", async (req, res) => {
       purchaseOrder.items
         .filter(
           (item) =>
-            !search || matches(purchaseOrder.poNumber) || matches(item.product.articleNumber),
+            !search ||
+            matches(purchaseOrder.poNumber) ||
+            matches(item.product.articleNumber),
         )
         .map((item) => ({ purchaseOrder, item })),
     );
 
-    const receivedTotals = await loadReceivedTotals(lines.map(({ item }) => item.id));
+    const receivedTotals = await loadReceivedTotals(
+      lines.map(({ item }) => item.id),
+    );
 
     res.json(
       lines.map(({ purchaseOrder, item }) => {
@@ -1077,7 +1181,10 @@ app.get("/receivings/open-lines", async (req, res) => {
           productName: item.product.name,
           quantityOrdered: item.quantityOrdered,
           previouslyReceived,
-          quantityExpected: outstandingQuantity(item.quantityOrdered, previouslyReceived),
+          quantityExpected: outstandingQuantity(
+            item.quantityOrdered,
+            previouslyReceived,
+          ),
           totalDifference: previouslyReceived - item.quantityOrdered,
         };
       }),
@@ -1133,7 +1240,11 @@ app.get("/receivings/report", async (req, res) => {
     });
 
     const figures = await loadDeliveryFigures(prisma, [
-      ...new Set(receivings.flatMap((r) => r.items.map((item) => item.purchaseOrderItemId))),
+      ...new Set(
+        receivings.flatMap((r) =>
+          r.items.map((item) => item.purchaseOrderItemId),
+        ),
+      ),
     ]);
 
     // One row per delivered PO line. Field meanings:
@@ -1176,9 +1287,13 @@ app.get("/receivings/report", async (req, res) => {
     // These are "not entered", which is different from a line entered as 0
     // delivered (that one is a row above). Expected delivery dates are stored
     // as calendar dates (midnight UTC), as the purchase order pages show them.
-    const receivedTodayLineIds = new Set(reportRows.map((row) => row.purchaseOrderItemId));
+    const receivedTodayLineIds = new Set(
+      reportRows.map((row) => row.purchaseOrderItemId),
+    );
     const expectedDayStart = new Date(`${date}T00:00:00.000Z`);
-    const expectedDayEnd = new Date(expectedDayStart.getTime() + 24 * 60 * 60 * 1000);
+    const expectedDayEnd = new Date(
+      expectedDayStart.getTime() + 24 * 60 * 60 * 1000,
+    );
 
     const expectedPurchaseOrders = await prisma.purchaseOrder.findMany({
       where: {
@@ -1211,11 +1326,16 @@ app.get("/receivings/report", async (req, res) => {
             product: item.product.name,
             quantityOrdered: item.quantityOrdered,
             previouslyReceived,
-            quantityExpected: outstandingQuantity(item.quantityOrdered, previouslyReceived),
+            quantityExpected: outstandingQuantity(
+              item.quantityOrdered,
+              previouslyReceived,
+            ),
           };
         })
         .filter(
-          (line) => line.quantityExpected > 0 && !receivedTodayLineIds.has(line.purchaseOrderItemId),
+          (line) =>
+            line.quantityExpected > 0 &&
+            !receivedTodayLineIds.has(line.purchaseOrderItemId),
         ),
     );
 
@@ -1330,17 +1450,28 @@ app.get("/receivings/:id", async (req, res) => {
 
 //User management (ADMIN only)
 
-const USER_ADMIN_STATUS = { invalid: 400, "not-found": 404, conflict: 409, forbidden: 403 } as const;
+const USER_ADMIN_STATUS = {
+  invalid: 400,
+  "not-found": 404,
+  conflict: 409,
+  forbidden: 403,
+} as const;
 
 // Logs only an error code: a database error's message can quote the query,
 // and these queries can include a password hash.
-function sendUserAdminError(res: express.Response, error: unknown, message: string) {
+function sendUserAdminError(
+  res: express.Response,
+  error: unknown,
+  message: string,
+) {
   if (error instanceof UserAdminError) {
     const text = error.message.charAt(0).toUpperCase() + error.message.slice(1);
     return res.status(USER_ADMIN_STATUS[error.kind]).json({ error: text });
   }
 
-  console.error(`[users] ${message} (code ${(error as { code?: unknown } | null)?.code ?? "unknown"})`);
+  console.error(
+    `[users] ${message} (code ${(error as { code?: unknown } | null)?.code ?? "unknown"})`,
+  );
 
   return res.status(500).json({ error: message });
 }
@@ -1353,7 +1484,10 @@ async function emailFromUserId(idParam: string | string[]) {
     throw new UserAdminError("Invalid user id", "invalid");
   }
 
-  const user = await prisma.user.findUnique({ where: { id }, select: { email: true } });
+  const user = await prisma.user.findUnique({
+    where: { id },
+    select: { email: true },
+  });
 
   if (!user) {
     throw new UserAdminError("User not found", "not-found");
@@ -1372,13 +1506,18 @@ app.get("/users", requireAdmin, async (req, res) => {
 
 app.post("/users", requireAdmin, async (req, res) => {
   try {
-    const { email, password } = (req.body ?? {}) as { email?: unknown; password?: unknown };
+    const { email, password } = (req.body ?? {}) as {
+      email?: unknown;
+      password?: unknown;
+    };
 
     if (typeof email !== "string" || typeof password !== "string") {
       throw new UserAdminError("Email and password are required", "invalid");
     }
 
-    res.status(201).json(await createWarehouseUser(prisma, { email, password }));
+    res
+      .status(201)
+      .json(await createWarehouseUser(prisma, { email, password }));
   } catch (error) {
     sendUserAdminError(res, error, "Failed to create user");
   }
@@ -1401,7 +1540,11 @@ app.post("/users/:id/reset-password", requireAdmin, async (req, res) => {
 
 app.post("/users/:id/deactivate", requireAdmin, async (req, res) => {
   try {
-    res.json(await deactivateUser(prisma, { email: await emailFromUserId(req.params.id) }));
+    res.json(
+      await deactivateUser(prisma, {
+        email: await emailFromUserId(req.params.id),
+      }),
+    );
   } catch (error) {
     sendUserAdminError(res, error, "Failed to deactivate user");
   }
@@ -1409,7 +1552,11 @@ app.post("/users/:id/deactivate", requireAdmin, async (req, res) => {
 
 app.post("/users/:id/reactivate", requireAdmin, async (req, res) => {
   try {
-    res.json(await reactivateUser(prisma, { email: await emailFromUserId(req.params.id) }));
+    res.json(
+      await reactivateUser(prisma, {
+        email: await emailFromUserId(req.params.id),
+      }),
+    );
   } catch (error) {
     sendUserAdminError(res, error, "Failed to reactivate user");
   }
