@@ -15,9 +15,13 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@prisma/adapter-pg": "7.9.1",
+    "@prisma/client": "7.9.1",
     "argon2": "0.45.1",
     "cors": "^2.8.6",
-    "express": "^5.2.1"
+    "dotenv": "17.4.2",
+    "express": "^5.2.1",
+    "pg": "8.23.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
@@ -25,5 +29,8 @@
     "@types/node": "^26.2.0",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2"
+  },
+  "resolutions": {
+    "pg": "8.23.0"
   }
 }
