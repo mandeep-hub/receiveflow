@@ -145,8 +145,6 @@ function ReceivingPage() {
 
   const [saving, setSaving] = useState(false);
 
-  const [entryMode, setEntryMode] = useState<"manual" | "import">("manual");
-
   // EP Kasser count per PO.
   // null means that the employee has not entered a value yet (sent as null).
   const [epCounts, setEpCounts] = useState<Record<number, number | null>>({});
@@ -842,463 +840,427 @@ function ReceivingPage() {
             </div>
           </div>
 
-          {/* Entry Mode */}
-          <div className="mt-6 inline-flex rounded-md border p-1">
-            <Button
-              type="button"
-              variant={entryMode === "manual" ? "default" : "ghost"}
-              onClick={() => setEntryMode("manual")}
-            >
-              Manual Entry
-            </Button>
+          {/* Open lines, entry and save */}
+          <div className="mt-8">
+            <div className="rounded-lg border bg-background">
+              {/* Table Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
+                <div>
+                  <h2 className="text-lg font-semibold">Open purchase order lines</h2>
 
-            <Button
-              type="button"
-              variant={entryMode === "import" ? "default" : "ghost"}
-              onClick={() => setEntryMode("import")}
-            >
-              Excel / Qlik Import
-            </Button>
-          </div>
-
-          {/* Manual Entry */}
-          {entryMode === "manual" && (
-            <div className="mt-8">
-              <div className="rounded-lg border bg-background">
-                {/* Table Header */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
-                  <div>
-                    <h2 className="text-lg font-semibold">Open purchase order lines</h2>
-
-                    <p className="text-sm text-muted-foreground">
-                      Only open and partially received purchase orders are shown.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-                    <span>
-                      Showing {visibleRows.length} of {rows.length} lines
-                    </span>
-
-                    <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={showOnlyEntered}
-                        onChange={(event) => setShowOnlyEntered(event.target.checked)}
-                      />
-                      Only entered lines
-                    </label>
-                  </div>
+                  <p className="text-sm text-muted-foreground">
+                    Only open and partially received purchase orders are shown.
+                  </p>
                 </div>
 
-                {visibleRows.length === 0 ? (
-                  <div className="p-12 text-center">
-                    {rows.length === 0 ? (
-                      <>
-                        <p className="font-medium">No purchase orders available for receiving.</p>
+                <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+                  <span>
+                    Showing {visibleRows.length} of {rows.length} lines
+                  </span>
 
-                        <p className="mt-2 text-sm text-muted-foreground">
-                          All current purchase orders have been fully received or are not ready
-                          for receiving.
-                        </p>
-                      </>
-                    ) : (
-                      <>
-                        <p className="font-medium">No matching purchase order line found.</p>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={showOnlyEntered}
+                      onChange={(event) => setShowOnlyEntered(event.target.checked)}
+                    />
+                    Only entered lines
+                  </label>
+                </div>
+              </div>
 
-                        <p className="mt-2 text-sm text-muted-foreground">
-                          Try a different article number or PO number.
-                        </p>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b bg-muted/40">
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">PO Number</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Supplier</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-center font-medium">EP Kasser</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Article</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Product</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Ordered</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Received so far</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Outstanding</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Delivered</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Difference</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Reason Code</th>
-                          <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Action</th>
-                        </tr>
-                      </thead>
+              {visibleRows.length === 0 ? (
+                <div className="p-12 text-center">
+                  {rows.length === 0 ? (
+                    <>
+                      <p className="font-medium">No purchase orders available for receiving.</p>
 
-                      <tbody>
-                        {visibleRows.map((row, index) => {
-                          const lineId = row.purchaseOrderItemId;
-                          const previousRow = visibleRows[index - 1];
-                          const isFirstRowOfPo =
-                            !previousRow || previousRow.purchaseOrderId !== row.purchaseOrderId;
+                      <p className="mt-2 text-sm text-muted-foreground">
+                        All current purchase orders have been fully received or are not ready
+                        for receiving.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="font-medium">No matching purchase order line found.</p>
 
-                          const isDiscrepancy = row.difference !== null && row.difference !== 0;
-                          const needsAction =
-                            isDiscrepancy || (row.quantityReceived !== null && row.reasonCode !== "");
+                      <p className="mt-2 text-sm text-muted-foreground">
+                        Try a different article number or PO number.
+                      </p>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b bg-muted/40">
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">PO Number</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Supplier</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-center font-medium">EP Kasser</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Article</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Product</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Ordered</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Received so far</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Outstanding</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Delivered</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Difference</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Reason Code</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Action</th>
+                      </tr>
+                    </thead>
 
-                          const quantityProblem = problemFor(row, "quantity");
-                          const reasonProblem = problemFor(row, "reason");
-                          const actionProblem = problemFor(row, "action");
+                    <tbody>
+                      {visibleRows.map((row, index) => {
+                        const lineId = row.purchaseOrderItemId;
+                        const previousRow = visibleRows[index - 1];
+                        const isFirstRowOfPo =
+                          !previousRow || previousRow.purchaseOrderId !== row.purchaseOrderId;
 
-                          // Keep a stored reason visible even if it no longer
-                          // fits after the quantity changed (it is then flagged).
-                          const reasonOptions = reasonOptionsFor(row.difference);
-                          const extraReason =
-                            row.reasonCode && !(reasonOptions as readonly string[]).includes(row.reasonCode)
-                              ? row.reasonCode
-                              : null;
+                        const isDiscrepancy = row.difference !== null && row.difference !== 0;
+                        const needsAction =
+                          isDiscrepancy || (row.quantityReceived !== null && row.reasonCode !== "");
 
-                          return (
-                            <tr
-                              key={lineId}
-                              className={`border-b last:border-0 ${
-                                selectedLineId === lineId
-                                  ? "outline-2 -outline-offset-2 outline-primary"
-                                  : ""
-                              } ${
-                                row.difference === null || row.difference === 0
-                                  ? "hover:bg-muted/30"
-                                  : row.difference < 0
-                                    ? "bg-destructive/5"
-                                    : "bg-amber-500/10"
-                              }`}
-                            >
-                              {/* PO Number */}
-                              <td className="whitespace-nowrap px-3 py-2 font-medium">
-                                {isFirstRowOfPo ? row.poNumber : ""}
-                              </td>
+                        const quantityProblem = problemFor(row, "quantity");
+                        const reasonProblem = problemFor(row, "reason");
+                        const actionProblem = problemFor(row, "action");
 
-                              {/* Supplier */}
-                              <td className="whitespace-nowrap px-3 py-2">
-                                {isFirstRowOfPo ? row.supplierName : ""}
-                              </td>
+                        // Keep a stored reason visible even if it no longer
+                        // fits after the quantity changed (it is then flagged).
+                        const reasonOptions = reasonOptionsFor(row.difference);
+                        const extraReason =
+                          row.reasonCode && !(reasonOptions as readonly string[]).includes(row.reasonCode)
+                            ? row.reasonCode
+                            : null;
 
-                              {/* EP Kasser (does not affect any quantity) */}
-                              <td className="px-3 py-2 text-center">
-                                {isFirstRowOfPo ? (
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="1"
-                                    inputMode="numeric"
-                                    aria-label={`EP Kasser for ${row.poNumber}`}
-                                    disabled={saving}
-                                    value={epCounts[row.purchaseOrderId] ?? ""}
-                                    onChange={(event) =>
-                                      updateEpCount(row.purchaseOrderId, event.target.value)
-                                    }
-                                    className="h-9 w-20 rounded-md border bg-background px-2 text-center text-sm"
-                                  />
-                                ) : null}
-                              </td>
+                        return (
+                          <tr
+                            key={lineId}
+                            className={`border-b last:border-0 ${
+                              selectedLineId === lineId
+                                ? "outline-2 -outline-offset-2 outline-primary"
+                                : ""
+                            } ${
+                              row.difference === null || row.difference === 0
+                                ? "hover:bg-muted/30"
+                                : row.difference < 0
+                                  ? "bg-destructive/5"
+                                  : "bg-amber-500/10"
+                            }`}
+                          >
+                            {/* PO Number */}
+                            <td className="whitespace-nowrap px-3 py-2 font-medium">
+                              {isFirstRowOfPo ? row.poNumber : ""}
+                            </td>
 
-                              {/* Article */}
-                              <td className="whitespace-nowrap px-3 py-2">{row.articleNumber}</td>
+                            {/* Supplier */}
+                            <td className="whitespace-nowrap px-3 py-2">
+                              {isFirstRowOfPo ? row.supplierName : ""}
+                            </td>
 
-                              {/* Product */}
-                              <td className="px-3 py-2">{row.productName}</td>
-
-                              {/* Ordered */}
-                              <td className="px-3 py-2 text-right">{row.quantityOrdered}</td>
-
-                              {/* Received so far */}
-                              <td className="px-3 py-2 text-right">{row.previouslyReceived}</td>
-
-                              {/* Outstanding before this delivery */}
-                              <td className="px-3 py-2 text-right">{row.quantityExpected}</td>
-
-                              {/* Delivered: the actual total, entered directly. Empty = not entered. */}
-                              <td className="px-3 py-2">
-                                {/* Which PO line is being entered, right at the box. */}
-                                {selectedLineId === lineId && (
-                                  <p
-                                    className="mb-1 whitespace-nowrap text-xs font-semibold text-primary"
-                                    aria-live="polite"
-                                  >
-                                    Entering: {row.poNumber} / {row.articleNumber}
-                                  </p>
-                                )}
-
+                            {/* EP Kasser (does not affect any quantity) */}
+                            <td className="px-3 py-2 text-center">
+                              {isFirstRowOfPo ? (
                                 <input
-                                  id={fieldId(lineId, "quantity")}
-                                  onFocus={() => setSelectedLineId(lineId)}
                                   type="number"
                                   min="0"
                                   step="1"
                                   inputMode="numeric"
-                                  aria-label={`Delivered quantity for ${row.poNumber} ${row.articleNumber}`}
-                                  placeholder="—"
+                                  aria-label={`EP Kasser for ${row.poNumber}`}
                                   disabled={saving}
-                                  value={row.quantityReceived ?? ""}
+                                  value={epCounts[row.purchaseOrderId] ?? ""}
                                   onChange={(event) =>
-                                    updateEntry(lineId, {
-                                      quantityReceived: parseQuantityInput(event.target.value),
-                                    })
+                                    updateEpCount(row.purchaseOrderId, event.target.value)
                                   }
-                                  onKeyDown={(event) => handleLineEnter(event, row)}
-                                  aria-invalid={Boolean(quantityProblem)}
-                                  className={`h-9 w-24 rounded-md border bg-background px-2 text-right text-sm ${
-                                    quantityProblem ? "border-destructive" : ""
-                                  }`}
+                                  className="h-9 w-20 rounded-md border bg-background px-2 text-center text-sm"
                                 />
+                              ) : null}
+                            </td>
 
-                                {quantityProblem && (
-                                  <p className="mt-1 max-w-40 text-xs text-destructive">{quantityProblem}</p>
-                                )}
-                              </td>
+                            {/* Article */}
+                            <td className="whitespace-nowrap px-3 py-2">{row.articleNumber}</td>
 
-                              {/* Difference: delivered minus outstanding */}
-                              <td className={`px-3 py-2 text-right font-semibold ${differenceClass(row.difference)}`}>
-                                {formatDifference(row.difference)}
-                              </td>
+                            {/* Product */}
+                            <td className="px-3 py-2">{row.productName}</td>
 
-                              {/* Reason Code */}
-                              <td className="px-3 py-2">
-                                <select
-                                  id={fieldId(lineId, "reason")}
-                                  value={row.reasonCode}
-                                  disabled={saving}
-                                  aria-label={`Reason code for ${row.poNumber} ${row.articleNumber}`}
-                                  aria-invalid={Boolean(reasonProblem)}
-                                  required={isDiscrepancy}
-                                  onChange={(event) => updateEntry(lineId, { reasonCode: event.target.value })}
-                                  onKeyDown={(event) => handleLineEnter(event, row)}
-                                  className={`h-9 min-w-44 rounded-md border bg-background px-2 text-sm ${
-                                    reasonProblem ? "border-destructive" : ""
-                                  }`}
+                            {/* Ordered */}
+                            <td className="px-3 py-2 text-right">{row.quantityOrdered}</td>
+
+                            {/* Received so far */}
+                            <td className="px-3 py-2 text-right">{row.previouslyReceived}</td>
+
+                            {/* Outstanding before this delivery */}
+                            <td className="px-3 py-2 text-right">{row.quantityExpected}</td>
+
+                            {/* Delivered: the actual total, entered directly. Empty = not entered. */}
+                            <td className="px-3 py-2">
+                              {/* Which PO line is being entered, right at the box. */}
+                              {selectedLineId === lineId && (
+                                <p
+                                  className="mb-1 whitespace-nowrap text-xs font-semibold text-primary"
+                                  aria-live="polite"
                                 >
-                                  <option value="">—</option>
-                                  {extraReason && <option value={extraReason}>{extraReason}</option>}
-                                  {reasonOptions.map((code) => (
-                                    <option key={code} value={code}>
-                                      {code}
-                                    </option>
-                                  ))}
-                                </select>
+                                  Entering: {row.poNumber} / {row.articleNumber}
+                                </p>
+                              )}
 
-                                {reasonProblem && (
-                                  <p className="mt-1 max-w-44 text-xs text-destructive">{reasonProblem}</p>
-                                )}
-                              </td>
+                              <input
+                                id={fieldId(lineId, "quantity")}
+                                onFocus={() => setSelectedLineId(lineId)}
+                                type="number"
+                                min="0"
+                                step="1"
+                                inputMode="numeric"
+                                aria-label={`Delivered quantity for ${row.poNumber} ${row.articleNumber}`}
+                                placeholder="—"
+                                disabled={saving}
+                                value={row.quantityReceived ?? ""}
+                                onChange={(event) =>
+                                  updateEntry(lineId, {
+                                    quantityReceived: parseQuantityInput(event.target.value),
+                                  })
+                                }
+                                onKeyDown={(event) => handleLineEnter(event, row)}
+                                aria-invalid={Boolean(quantityProblem)}
+                                className={`h-9 w-24 rounded-md border bg-background px-2 text-right text-sm ${
+                                  quantityProblem ? "border-destructive" : ""
+                                }`}
+                              />
 
-                              {/* Action */}
-                              <td className="px-3 py-2">
-                                <select
-                                  id={fieldId(lineId, "action")}
-                                  value={row.actionStatus}
-                                  disabled={saving}
-                                  aria-label={`Action for ${row.poNumber} ${row.articleNumber}`}
-                                  aria-invalid={Boolean(actionProblem)}
-                                  required={needsAction}
-                                  onChange={(event) => updateEntry(lineId, { actionStatus: event.target.value })}
-                                  onKeyDown={(event) => handleLineEnter(event, row)}
-                                  className={`h-9 min-w-44 rounded-md border bg-background px-2 text-sm ${
-                                    actionProblem ? "border-destructive" : ""
-                                  }`}
-                                >
-                                  <option value="">—</option>
-                                  {ACTION_CODES.map((code) => (
-                                    <option key={code} value={code}>
-                                      {code}
-                                    </option>
-                                  ))}
-                                </select>
+                              {quantityProblem && (
+                                <p className="mt-1 max-w-40 text-xs text-destructive">{quantityProblem}</p>
+                              )}
+                            </td>
 
-                                {actionProblem && (
-                                  <p className="mt-1 max-w-44 text-xs text-destructive">{actionProblem}</p>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                            {/* Difference: delivered minus outstanding */}
+                            <td className={`px-3 py-2 text-right font-semibold ${differenceClass(row.difference)}`}>
+                              {formatDifference(row.difference)}
+                            </td>
 
-                {/* Totals of everything entered and not yet saved */}
-                <div className="grid border-t md:grid-cols-4">
-                  <div className="border-b p-4 md:border-b-0 md:border-r">
-                    <p className="text-sm text-muted-foreground">Entered, not saved</p>
-                    <p className="mt-1 text-2xl font-bold">
-                      {enteredRows.length === 0
-                        ? "—"
-                        : `${enteredRows.length} line${enteredRows.length === 1 ? "" : "s"} · ${enteredPoCount} PO${enteredPoCount === 1 ? "" : "s"}`}
-                    </p>
-                  </div>
+                            {/* Reason Code */}
+                            <td className="px-3 py-2">
+                              <select
+                                id={fieldId(lineId, "reason")}
+                                value={row.reasonCode}
+                                disabled={saving}
+                                aria-label={`Reason code for ${row.poNumber} ${row.articleNumber}`}
+                                aria-invalid={Boolean(reasonProblem)}
+                                required={isDiscrepancy}
+                                onChange={(event) => updateEntry(lineId, { reasonCode: event.target.value })}
+                                onKeyDown={(event) => handleLineEnter(event, row)}
+                                className={`h-9 min-w-44 rounded-md border bg-background px-2 text-sm ${
+                                  reasonProblem ? "border-destructive" : ""
+                                }`}
+                              >
+                                <option value="">—</option>
+                                {extraReason && <option value={extraReason}>{extraReason}</option>}
+                                {reasonOptions.map((code) => (
+                                  <option key={code} value={code}>
+                                    {code}
+                                  </option>
+                                ))}
+                              </select>
 
-                  <div className="border-b p-4 md:border-b-0 md:border-r">
-                    <p className="text-sm text-muted-foreground">Total Outstanding</p>
-                    <p className="mt-1 text-2xl font-bold">{enteredRows.length ? totalExpected : "—"}</p>
-                  </div>
+                              {reasonProblem && (
+                                <p className="mt-1 max-w-44 text-xs text-destructive">{reasonProblem}</p>
+                              )}
+                            </td>
 
-                  <div className="border-b p-4 md:border-b-0 md:border-r">
-                    <p className="text-sm text-muted-foreground">Total Delivered</p>
-                    <p className="mt-1 text-2xl font-bold">{enteredRows.length ? totalDelivered : "—"}</p>
-                  </div>
+                            {/* Action */}
+                            <td className="px-3 py-2">
+                              <select
+                                id={fieldId(lineId, "action")}
+                                value={row.actionStatus}
+                                disabled={saving}
+                                aria-label={`Action for ${row.poNumber} ${row.articleNumber}`}
+                                aria-invalid={Boolean(actionProblem)}
+                                required={needsAction}
+                                onChange={(event) => updateEntry(lineId, { actionStatus: event.target.value })}
+                                onKeyDown={(event) => handleLineEnter(event, row)}
+                                className={`h-9 min-w-44 rounded-md border bg-background px-2 text-sm ${
+                                  actionProblem ? "border-destructive" : ""
+                                }`}
+                              >
+                                <option value="">—</option>
+                                {ACTION_CODES.map((code) => (
+                                  <option key={code} value={code}>
+                                    {code}
+                                  </option>
+                                ))}
+                              </select>
 
-                  <div className="p-4">
-                    <p className="text-sm text-muted-foreground">Total Difference</p>
-                    <p
-                      className={`mt-1 text-2xl font-bold ${
-                        enteredRows.length ? differenceClass(totalDifference) : "text-muted-foreground"
-                      }`}
-                    >
-                      {enteredRows.length ? formatDifference(totalDifference) : "—"}
-                    </p>
-                  </div>
+                              {actionProblem && (
+                                <p className="mt-1 max-w-44 text-xs text-destructive">{actionProblem}</p>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Totals of everything entered and not yet saved */}
+              <div className="grid border-t md:grid-cols-4">
+                <div className="border-b p-4 md:border-b-0 md:border-r">
+                  <p className="text-sm text-muted-foreground">Entered, not saved</p>
+                  <p className="mt-1 text-2xl font-bold">
+                    {enteredRows.length === 0
+                      ? "—"
+                      : `${enteredRows.length} line${enteredRows.length === 1 ? "" : "s"} · ${enteredPoCount} PO${enteredPoCount === 1 ? "" : "s"}`}
+                  </p>
+                </div>
+
+                <div className="border-b p-4 md:border-b-0 md:border-r">
+                  <p className="text-sm text-muted-foreground">Total Outstanding</p>
+                  <p className="mt-1 text-2xl font-bold">{enteredRows.length ? totalExpected : "—"}</p>
+                </div>
+
+                <div className="border-b p-4 md:border-b-0 md:border-r">
+                  <p className="text-sm text-muted-foreground">Total Delivered</p>
+                  <p className="mt-1 text-2xl font-bold">{enteredRows.length ? totalDelivered : "—"}</p>
+                </div>
+
+                <div className="p-4">
+                  <p className="text-sm text-muted-foreground">Total Difference</p>
+                  <p
+                    className={`mt-1 text-2xl font-bold ${
+                      enteredRows.length ? differenceClass(totalDifference) : "text-muted-foreground"
+                    }`}
+                  >
+                    {enteredRows.length ? formatDifference(totalDifference) : "—"}
+                  </p>
                 </div>
               </div>
+            </div>
 
-              {/* Result of the last save attempt */}
-              {saveMessage && (
-                <div
-                  role={saveMessage.kind === "error" ? "alert" : "status"}
-                  className={`mt-4 rounded-md border p-4 text-sm ${
-                    saveMessage.kind === "error"
-                      ? "border-destructive text-destructive"
-                      : "border-green-600 text-green-700"
-                  }`}
-                >
-                  {saveMessage.lines.map((line) => (
-                    <p key={line.text}>{line.text}</p>
-                  ))}
-                </div>
-              )}
+            {/* Result of the last save attempt */}
+            {saveMessage && (
+              <div
+                role={saveMessage.kind === "error" ? "alert" : "status"}
+                className={`mt-4 rounded-md border p-4 text-sm ${
+                  saveMessage.kind === "error"
+                    ? "border-destructive text-destructive"
+                    : "border-green-600 text-green-700"
+                }`}
+              >
+                {saveMessage.lines.map((line) => (
+                  <p key={line.text}>{line.text}</p>
+                ))}
+              </div>
+            )}
 
-              {/* Saving is paused while the quantities on screen may be out of date */}
-              {dataIsStale && (
-                <div
-                  role="alert"
-                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive p-4 text-sm text-destructive"
-                >
-                  <p>
-                    The latest quantities could not be loaded, so the numbers on screen may be out
-                    of date. Saving is paused until they are reloaded.
-                  </p>
+            {/* Saving is paused while the quantities on screen may be out of date */}
+            {dataIsStale && (
+              <div
+                role="alert"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive p-4 text-sm text-destructive"
+              >
+                <p>
+                  The latest quantities could not be loaded, so the numbers on screen may be out
+                  of date. Saving is paused until they are reloaded.
+                </p>
 
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={handleManualReload}
-                    disabled={reloading}
-                  >
-                    {reloading ? "Reloading..." : "Reload data"}
-                  </Button>
-                </div>
-              )}
-
-              {/* POs whose last save was uncertain: sent again only after an explicit confirmation */}
-              {uncertainPos.length > 0 && (
-                <div
-                  role="alert"
-                  className="mt-4 space-y-4 rounded-md border border-destructive p-4 text-sm text-destructive"
-                >
-                  {uncertainPos.map(({ purchaseOrderId, poNumber }) => {
-                    const stillOpen = lines.some((line) => line.purchaseOrderId === purchaseOrderId);
-
-                    // Not receivable any more (for example fully received):
-                    // nothing can be sent, so only explain and allow dismissing.
-                    if (!stillOpen) {
-                      return (
-                        <div
-                          key={purchaseOrderId}
-                          className="flex flex-wrap items-center justify-between gap-3"
-                        >
-                          <p>{closedPurchaseOrderText(poNumber, closedStatuses[purchaseOrderId])}</p>
-
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => clearUncertain(purchaseOrderId)}
-                          >
-                            Dismiss
-                          </Button>
-                        </div>
-                      );
-                    }
-
-                    return (
-                      <div key={purchaseOrderId} className="space-y-2">
-                        <p>
-                          {poNumber}: the last save may already have been recorded, even though no
-                          confirmation was received. Check its "Received so far" column against the
-                          delivery. If the delivery is already included there, choose "It was saved
-                          – clear these entries". Only allow sending it again if it is not included;
-                          otherwise it would be recorded twice.
-                        </p>
-
-                        {dataIsStale && (
-                          <p>
-                            Reload the data first: the "Received so far" numbers on screen may be
-                            out of date.
-                          </p>
-                        )}
-
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => clearSavedUncertain(purchaseOrderId, poNumber)}
-                            disabled={saving || dataIsStale}
-                          >
-                            It was saved – clear these entries
-                          </Button>
-
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => clearUncertain(purchaseOrderId)}
-                            disabled={saving || dataIsStale}
-                          >
-                            I checked "Received so far" – {poNumber} was not saved, allow sending
-                            it again
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Save */}
-              <div className="mt-4 flex justify-end">
                 <Button
                   type="button"
-                  onClick={handleSaveReceiving}
-                  disabled={enteredRows.length === 0 || saving || dataIsStale}
+                  variant="outline"
+                  onClick={handleManualReload}
+                  disabled={reloading}
                 >
-                  {saving
-                    ? "Saving..."
-                    : enteredRows.length > 0
-                      ? `Save Receiving (${enteredRows.length} line${enteredRows.length === 1 ? "" : "s"})`
-                      : "Save Receiving"}
+                  {reloading ? "Reloading..." : "Reload data"}
                 </Button>
               </div>
-            </div>
-          )}
+            )}
 
-          {/* Excel / Qlik Import */}
-          {entryMode === "import" && (
-            <div className="mt-8 rounded-lg border border-dashed p-12 text-center">
-              <h2 className="text-lg font-semibold">Excel / Qlik Import</h2>
+            {/* POs whose last save was uncertain: sent again only after an explicit confirmation */}
+            {uncertainPos.length > 0 && (
+              <div
+                role="alert"
+                className="mt-4 space-y-4 rounded-md border border-destructive p-4 text-sm text-destructive"
+              >
+                {uncertainPos.map(({ purchaseOrderId, poNumber }) => {
+                  const stillOpen = lines.some((line) => line.purchaseOrderId === purchaseOrderId);
 
-              <p className="mt-2 text-sm text-muted-foreground">
-                Import functionality will be connected later.
-              </p>
+                  // Not receivable any more (for example fully received):
+                  // nothing can be sent, so only explain and allow dismissing.
+                  if (!stillOpen) {
+                    return (
+                      <div
+                        key={purchaseOrderId}
+                        className="flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <p>{closedPurchaseOrderText(poNumber, closedStatuses[purchaseOrderId])}</p>
 
-              <Button type="button" className="mt-4">
-                Choose Excel File
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => clearUncertain(purchaseOrderId)}
+                        >
+                          Dismiss
+                        </Button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div key={purchaseOrderId} className="space-y-2">
+                      <p>
+                        {poNumber}: the last save may already have been recorded, even though no
+                        confirmation was received. Check its "Received so far" column against the
+                        delivery. If the delivery is already included there, choose "It was saved
+                        – clear these entries". Only allow sending it again if it is not included;
+                        otherwise it would be recorded twice.
+                      </p>
+
+                      {dataIsStale && (
+                        <p>
+                          Reload the data first: the "Received so far" numbers on screen may be
+                          out of date.
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => clearSavedUncertain(purchaseOrderId, poNumber)}
+                          disabled={saving || dataIsStale}
+                        >
+                          It was saved – clear these entries
+                        </Button>
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => clearUncertain(purchaseOrderId)}
+                          disabled={saving || dataIsStale}
+                        >
+                          I checked "Received so far" – {poNumber} was not saved, allow sending
+                          it again
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Save */}
+            <div className="mt-4 flex justify-end">
+              <Button
+                type="button"
+                onClick={handleSaveReceiving}
+                disabled={enteredRows.length === 0 || saving || dataIsStale}
+              >
+                {saving
+                  ? "Saving..."
+                  : enteredRows.length > 0
+                    ? `Save Receiving (${enteredRows.length} line${enteredRows.length === 1 ? "" : "s"})`
+                    : "Save Receiving"}
               </Button>
             </div>
-          )}
+          </div>
         </>
       )}
     </div>

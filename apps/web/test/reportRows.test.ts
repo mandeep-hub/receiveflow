@@ -132,11 +132,15 @@ test("an old receiving still displays: old codes, EP Kasser 0, no receivedBy or 
 // ---------- Not received ----------
 
 import {
+  DISCREPANCY_NOTE,
   notReceivedLines,
   notReceivedRowValues,
   notReceivedTotals,
   NOT_RECEIVED_COLUMNS,
+  NOT_RECEIVED_TITLE,
   summaryTableRows,
+  TOTAL_DELIVERED_LABEL,
+  TOTAL_DELIVERED_NOTE,
   type NotReceivedLine,
   type ReportResponse,
 } from "../src/report/reportRows.ts";
@@ -210,10 +214,97 @@ test("the summary keeps its five figures in order and adds the not-received tota
   assert.deepEqual(rows, [
     ["Total POs", 1],
     ["Total Items", 2],
-    ["Total Delivered", 3],
+    ["Total Delivered (all deliveries)", 3],
     ["Total EP Kasser", 4],
     ["Total Discrepancies", 5],
-    ["Total Not Received Lines", 2],
-    ["Total Not Received Outstanding Qty", 15],
+    ["Total Expected, Not Entered Lines", 2],
+    ["Total Expected, Not Entered Outstanding Qty", 15],
   ]);
+});
+
+test("labels separate historical delivery discrepancies from what is outstanding now", () => {
+  assert.equal(NOT_RECEIVED_TITLE, "Expected, Not Entered");
+  assert.equal(
+    DISCREPANCY_NOTE,
+    "Discrepancies record differences at the time of each delivery. They do not necessarily represent the quantity currently outstanding.",
+  );
+  assert.equal(TOTAL_DELIVERED_LABEL, "Total Delivered (all deliveries)");
+  assert.match(TOTAL_DELIVERED_NOTE, /including deliveries without a discrepancy/);
+  // Delivery rows show outstanding before the delivery; the not-received
+  // list shows what is outstanding now.
+  assert.ok(DISCREPANCY_COLUMNS.includes("Outstanding Before"));
+  assert.ok(NOT_RECEIVED_COLUMNS.includes("Outstanding Now"));
+  assert.ok(!(NOT_RECEIVED_COLUMNS as readonly string[]).includes("Outstanding"));
+});
+
+// ---------- Delivery history of lines with a discrepancy ----------
+
+import {
+  deliveryHistoryRows,
+  deliveryHistoryRowValues,
+  deliveryResult,
+  DELIVERY_HISTORY_COLUMNS,
+  isDiscrepancy,
+  lineResults,
+} from "../src/report/reportRows.ts";
+
+// PO 200264 as the API returns it: 40 ordered, 35 delivered (-5), then 5.
+const po200264 = {
+  purchaseOrderId: 264,
+  poNumber: "200264",
+  purchaseOrderItemId: 14,
+  articleNumber: "1005",
+  product: "Pink Lady",
+  quantityOrdered: 40,
+};
+const firstDelivery = row({ ...po200264, receivingId: 31, previouslyReceived: 0, quantityExpected: 40, remainingQuantity: 40, quantityReceived: 35, difference: -5, totalReceived: 35, totalDifference: -5, reasonCode: "LESS PCS IN BOX", actionStatus: "DELIVERED LESS" });
+const secondDelivery = row({ ...po200264, receivingId: 32, previouslyReceived: 35, quantityExpected: 5, remainingQuantity: 5, quantityReceived: 5, difference: 0, totalReceived: 40, totalDifference: 0 });
+
+test("PO 200264: both deliveries are shown, the zero-difference one included, and only one is a discrepancy", () => {
+  const history = deliveryHistoryRows({ rows: [firstDelivery, secondDelivery] });
+
+  assert.deepEqual(history, [firstDelivery, secondDelivery]);
+  assert.equal(history.filter(isDiscrepancy).length, 1);
+
+  const at = (name: (typeof DELIVERY_HISTORY_COLUMNS)[number]) => DELIVERY_HISTORY_COLUMNS.indexOf(name);
+  const pick = (values: unknown[]) =>
+    (["Ordered", "Received Before", "Outstanding Before", "Delivered", "Difference", "Delivery Result"] as const).map((name) => values[at(name)]);
+
+  assert.deepEqual(pick(deliveryHistoryRowValues(firstDelivery)), [40, 0, 40, 35, -5, "Short delivery"]);
+  assert.deepEqual(pick(deliveryHistoryRowValues(secondDelivery)), [40, 35, 5, 5, 0, "Completed outstanding"]);
+});
+
+test("PO 200264: the line result is ordered 40, received 40, outstanding 0, difference 0", () => {
+  assert.deepEqual(lineResults([firstDelivery, secondDelivery]), [
+    {
+      poNumber: "200264",
+      supplier: "Supplier",
+      articleNumber: "1005",
+      product: "Pink Lady",
+      quantityOrdered: 40,
+      totalReceived: 40,
+      finalOutstanding: 0,
+      finalDifference: 0,
+    },
+  ]);
+  // Rows in any order: the result comes from the last saved delivery.
+  assert.equal(lineResults([secondDelivery, firstDelivery])[0].totalReceived, 40);
+});
+
+test("lines without any discrepancy that day stay out of the delivery history; order is PO, line, save order", () => {
+  const unrelated = row({ receivingId: 30, poNumber: "200100", purchaseOrderItemId: 7, difference: 0 });
+  const otherShort = row({ receivingId: 29, poNumber: "200300", purchaseOrderItemId: 9, quantityReceived: 8, difference: -2 });
+  const history = deliveryHistoryRows({ rows: [otherShort, secondDelivery, unrelated, firstDelivery] });
+
+  assert.deepEqual(history.map((r) => r.receivingId), [31, 32, 29]);
+});
+
+test("delivery results, and a line result without the API's running total", () => {
+  assert.equal(deliveryResult(row({ difference: 3, quantityReceived: 13 })), "Over delivery");
+  assert.equal(deliveryResult(row({ difference: 0 })), "As expected");
+  // Zero difference after an earlier delivery, but the line is still not complete.
+  assert.equal(deliveryResult(row({ previouslyReceived: 2, quantityExpected: 3, quantityReceived: 3, difference: 0 })), "As expected");
+
+  const old = row({ ...po200264, receivingId: 32, previouslyReceived: 35, quantityReceived: 3, difference: -2 });
+  assert.deepEqual(lineResults([old]).map((r) => [r.totalReceived, r.finalOutstanding, r.finalDifference]), [[38, 2, -2]]);
 });

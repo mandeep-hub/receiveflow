@@ -5,9 +5,16 @@ import * as XLSX from "xlsx";
 import type { jsPDF } from "jspdf";
 import {
   copenhagenDate,
+  deliveryHistoryRows,
+  deliveryResult,
+  DISCREPANCY_NOTE,
   epKasserCell,
   formatSignedDifference,
   isDiscrepancy,
+  LINE_RESULTS_COLUMNS,
+  LINE_RESULTS_EXPLANATION,
+  LINE_RESULTS_TITLE,
+  lineResults,
   NO_NOT_RECEIVED_TEXT,
   NOT_RECEIVED_EXPLANATION,
   NOT_RECEIVED_TITLE,
@@ -15,6 +22,8 @@ import {
   notReceivedTotals,
   outstandingBefore,
   summaryTableRows,
+  TOTAL_DELIVERED_LABEL,
+  TOTAL_DELIVERED_NOTE,
   type ReportResponse,
 } from "@/report/reportRows";
 import {
@@ -68,7 +77,7 @@ function ReportPage() {
   }
 
   // The files are built in report/reportExports.ts (existing content plus
-  // the "Not Received" lines); here they are only named and saved.
+  // the "Expected, Not Entered" lines); here they are only named and saved.
   function runExport(failureMessage: string, save: (current: ReportResponse) => void) {
     if (!report) {
       return;
@@ -131,7 +140,10 @@ function ReportPage() {
     );
   }
 
-  const discrepancyRows = report?.rows.filter(isDiscrepancy) ?? [];
+  // Lines with a discrepancy: all their deliveries of the day, also those
+  // without a discrepancy, and each line's cumulative result.
+  const discrepancyRows = report ? deliveryHistoryRows(report) : [];
+  const discrepancyLineResults = lineResults(discrepancyRows);
   const notReceived = report ? notReceivedLines(report) : [];
   const notReceivedTotal = notReceivedTotals(notReceived);
 
@@ -189,6 +201,10 @@ function ReportPage() {
                 <p className="text-sm text-muted-foreground">{label}</p>
 
                 <p className="mt-1 text-2xl font-bold">{value}</p>
+
+                {label === TOTAL_DELIVERED_LABEL && (
+                  <p className="mt-1 text-xs text-muted-foreground">{TOTAL_DELIVERED_NOTE}</p>
+                )}
               </div>
             ))}
           </div>
@@ -201,9 +217,13 @@ function ReportPage() {
                   <h2 className="text-xl font-semibold">Discrepancy Summary</h2>
 
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Receiving items whose delivered quantity differs from
-                    what was outstanding before the delivery.
+                    Every delivery on this date of PO lines with a
+                    discrepancy, in the order they were saved, including
+                    deliveries without a discrepancy (for example one that
+                    completed the outstanding quantity).
                   </p>
+
+                  <p className="mt-1 text-sm font-medium">{DISCREPANCY_NOTE}</p>
                 </div>
 
                 <Button
@@ -272,6 +292,10 @@ function ReportPage() {
                         <th className="whitespace-nowrap px-3 py-3 text-left font-medium">
                           Action Required
                         </th>
+
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">
+                          Delivery Result
+                        </th>
                       </tr>
                     </thead>
 
@@ -279,7 +303,9 @@ function ReportPage() {
                       {discrepancyRows.map((row) => (
                         <tr
                           key={`${row.receivingId}-${row.purchaseOrderItemId}`}
-                          className="border-b last:border-0 hover:bg-muted/30"
+                          className={`border-b last:border-0 hover:bg-muted/30 ${
+                            isDiscrepancy(row) ? "" : "text-muted-foreground"
+                          }`}
                         >
                           <td className="whitespace-nowrap px-3 py-2 font-medium">
                             {row.poNumber}
@@ -332,10 +358,70 @@ function ReportPage() {
                           <td className="whitespace-nowrap px-3 py-2">
                             {row.actionStatus ?? "—"}
                           </td>
+
+                          <td className="whitespace-nowrap px-3 py-2 font-medium">
+                            {deliveryResult(row)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {/* Cumulative result of each line above */}
+              {discrepancyLineResults.length > 0 && (
+                <div className="mt-6">
+                  <h3 className="text-lg font-semibold">{LINE_RESULTS_TITLE}</h3>
+
+                  <p className="mt-1 text-sm text-muted-foreground">{LINE_RESULTS_EXPLANATION}</p>
+
+                  <div className="mt-3 overflow-x-auto rounded-lg border">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b bg-muted/40">
+                          {LINE_RESULTS_COLUMNS.map((name, index) => (
+                            <th
+                              key={name}
+                              className={`whitespace-nowrap px-3 py-3 font-medium ${
+                                index < 4 ? "text-left" : "text-right"
+                              }`}
+                            >
+                              {name}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+
+                      <tbody>
+                        {discrepancyLineResults.map((result) => (
+                          <tr
+                            key={`${result.poNumber}-${result.articleNumber}`}
+                            className="border-b last:border-0 hover:bg-muted/30"
+                          >
+                            <td className="whitespace-nowrap px-3 py-2 font-medium">{result.poNumber}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.supplier}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.articleNumber}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.product}</td>
+                            <td className="px-3 py-2 text-right">{result.quantityOrdered}</td>
+                            <td className="px-3 py-2 text-right">{result.totalReceived}</td>
+                            <td className="px-3 py-2 text-right font-semibold">{result.finalOutstanding}</td>
+                            <td
+                              className={`px-3 py-2 text-right font-semibold ${
+                                result.finalDifference < 0
+                                  ? "text-destructive"
+                                  : result.finalDifference > 0
+                                    ? "text-green-600"
+                                    : "text-muted-foreground"
+                              }`}
+                            >
+                              {formatSignedDifference(result.finalDifference)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
             </div>
@@ -353,6 +439,8 @@ function ReportPage() {
                   <p className="mt-1 text-sm text-muted-foreground">
                     All receiving records for {report.date}.
                   </p>
+
+                  <p className="mt-1 text-sm font-medium">{DISCREPANCY_NOTE}</p>
                 </div>
 
                 <Button
@@ -505,7 +593,7 @@ function ReportPage() {
             </div>
           )}
 
-          {/* Not Received: expected lines with nothing entered on this date.
+          {/* Expected, Not Entered: expected lines with nothing entered on this date.
               Shown in both views; separate from the delivery rows above (a
               line entered as 0 is a delivery row, with its reason and action). */}
           <div className="mt-8">
@@ -521,7 +609,7 @@ function ReportPage() {
               <>
                 <p className="mt-2 text-sm">
                   {notReceivedTotal.lines} line{notReceivedTotal.lines === 1 ? "" : "s"}, outstanding
-                  quantity {notReceivedTotal.outstanding}.
+                  now {notReceivedTotal.outstanding}.
                 </p>
 
                 <div className="mt-4 overflow-x-auto rounded-lg border">
@@ -536,7 +624,7 @@ function ReportPage() {
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
                           Previously Received
                         </th>
-                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Outstanding</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Outstanding Now</th>
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Delivered</th>
                       </tr>
                     </thead>

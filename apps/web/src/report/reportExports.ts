@@ -3,18 +3,25 @@
 // Report page names and saves it. No `@/` imports, so these can be tested
 // with plain `node --test`.
 //
-// Every export keeps its existing content and adds the "Not Received" lines
-// after it: in Excel as a separate "Not Received" worksheet (the existing
-// worksheet is unchanged), in PDF as a table below the existing one.
+// Every export keeps its existing content and adds the "Expected, Not
+// Entered" lines after it: in Excel as a separate worksheet (the existing
+// worksheet is unchanged), in PDF as a table below the existing one. The
+// discrepancy and full-report exports also carry DISCREPANCY_NOTE.
 import * as XLSX from "xlsx";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import {
-  DISCREPANCY_COLUMNS,
-  discrepancyRowValues,
+  DELIVERY_HISTORY_COLUMNS,
+  deliveryHistoryRows,
+  deliveryHistoryRowValues,
+  DISCREPANCY_NOTE,
   FULL_REPORT_COLUMNS,
   fullReportRowValues,
-  isDiscrepancy,
+  LINE_RESULTS_COLUMNS,
+  LINE_RESULTS_EXPLANATION,
+  LINE_RESULTS_TITLE,
+  lineResults,
+  lineResultValues,
   NO_NOT_RECEIVED_TEXT,
   NOT_RECEIVED_COLUMNS,
   NOT_RECEIVED_EXPLANATION,
@@ -26,13 +33,13 @@ import {
   type ReportResponse,
 } from "./reportRows.ts";
 
-export const NOT_RECEIVED_SHEET = "Not Received";
+export const NOT_RECEIVED_SHEET = NOT_RECEIVED_TITLE;
 
 type FormatDateTime = (value: string) => string;
 
 // ---------- Excel ----------
 
-// The "Not Received" worksheet added to all three workbooks.
+// The "Expected, Not Entered" worksheet added to all three workbooks.
 function notReceivedSheet(report: ReportResponse) {
   const lines = notReceivedLines(report);
   const totals = notReceivedTotals(lines);
@@ -45,8 +52,8 @@ function notReceivedSheet(report: ReportResponse) {
     [...NOT_RECEIVED_COLUMNS],
     ...(lines.length > 0 ? lines.map(notReceivedRowValues) : [[NO_NOT_RECEIVED_TEXT]]),
     [],
-    ["Not Received Lines", totals.lines],
-    ["Outstanding Quantity", totals.outstanding],
+    [`${NOT_RECEIVED_TITLE} Lines`, totals.lines],
+    ["Outstanding Now", totals.outstanding],
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(data);
@@ -86,15 +93,28 @@ export function summaryWorkbook(report: ReportResponse) {
   return workbook;
 }
 
+// Lines with a discrepancy: every delivery of the day (also those without a
+// discrepancy), then each line's cumulative result.
 export function discrepancyWorkbook(report: ReportResponse) {
-  const discrepancyRows = report.rows.filter(isDiscrepancy);
+  const historyRows = deliveryHistoryRows(report);
+  const results = lineResults(historyRows);
 
   const data = [
     ["ReceiveFlow - Discrepancy Summary"],
     [`Report Date: ${report.date}`],
+    [DISCREPANCY_NOTE],
     [],
-    [...DISCREPANCY_COLUMNS],
-    ...discrepancyRows.map((row) => discrepancyRowValues(row)),
+    [...DELIVERY_HISTORY_COLUMNS],
+    ...historyRows.map((row) => deliveryHistoryRowValues(row)),
+    ...(results.length > 0
+      ? [
+          [],
+          [LINE_RESULTS_TITLE],
+          [LINE_RESULTS_EXPLANATION],
+          [...LINE_RESULTS_COLUMNS],
+          ...results.map(lineResultValues),
+        ]
+      : []),
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(data);
@@ -111,6 +131,7 @@ export function discrepancyWorkbook(report: ReportResponse) {
     { wch: 12 },
     { wch: 25 },
     { wch: 25 },
+    { wch: 22 },
   ];
 
   const workbook = XLSX.utils.book_new();
@@ -125,6 +146,7 @@ export function fullReportWorkbook(report: ReportResponse, formatDateTime: Forma
   const data = [
     ["ReceiveFlow - Full Receiving Report"],
     [`Report Date: ${report.date}`],
+    [DISCREPANCY_NOTE],
     [],
     [...FULL_REPORT_COLUMNS],
     // An empty EP Kasser is "" (an empty cell), never 0.
@@ -161,8 +183,47 @@ export function fullReportWorkbook(report: ReportResponse, formatDateTime: Forma
 
 type PdfWithTable = jsPDF & { lastAutoTable?: { finalY: number } };
 
-// The "Not Received" section, below the existing table (on a new page when
+// The DISCREPANCY_NOTE under a landscape report's date line. Returns where
+// the table should start.
+function addDiscrepancyNote(pdf: jsPDF) {
+  const pageWidth = pdf.internal.pageSize.getWidth();
+
+  pdf.setFontSize(9);
+  const note: string[] = pdf.splitTextToSize(DISCREPANCY_NOTE, pageWidth - 28);
+  pdf.text(note, 14, 34);
+
+  return 34 + note.length * 4 + 2;
+}
+
+// The "Line Results" table below the delivery history (on a new page when
 // there is no room left for the heading and a few lines).
+function addLineResultsSection(pdf: jsPDF, results: ReturnType<typeof lineResults>) {
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  let y = ((pdf as PdfWithTable).lastAutoTable?.finalY ?? 36) + 12;
+
+  if (y > pageHeight - 50) {
+    pdf.addPage();
+    y = 20;
+  }
+
+  pdf.setFontSize(14);
+  pdf.text(LINE_RESULTS_TITLE, 14, y);
+
+  pdf.setFontSize(9);
+  pdf.text(LINE_RESULTS_EXPLANATION, 14, y + 6);
+
+  autoTable(pdf, {
+    startY: y + 10,
+    head: [[...LINE_RESULTS_COLUMNS]],
+    body: results.map(lineResultValues),
+    styles: {
+      fontSize: 8,
+    },
+  });
+}
+
+// The "Expected, Not Entered" section, below the existing table (on a new
+// page when there is no room left for the heading and a few lines).
 function addNotReceivedSection(pdf: jsPDF, report: ReportResponse, fontSize: number) {
   const lines = notReceivedLines(report);
   const totals = notReceivedTotals(lines);
@@ -184,7 +245,7 @@ function addNotReceivedSection(pdf: jsPDF, report: ReportResponse, fontSize: num
   pdf.text(explanation, 14, y + 6);
   y += 6 + explanation.length * 4;
 
-  pdf.text(`Lines: ${totals.lines}, outstanding quantity: ${totals.outstanding}`, 14, y + 2);
+  pdf.text(`Lines: ${totals.lines}, outstanding now: ${totals.outstanding}`, 14, y + 2);
 
   if (lines.length === 0) {
     pdf.text(NO_NOT_RECEIVED_TEXT, 14, y + 8);
@@ -222,7 +283,8 @@ export function summaryPdf(report: ReportResponse) {
 }
 
 export function discrepancyPdf(report: ReportResponse) {
-  const discrepancyRows = report.rows.filter(isDiscrepancy);
+  const historyRows = deliveryHistoryRows(report);
+  const results = lineResults(historyRows);
 
   const pdf = new jsPDF({
     orientation: "landscape",
@@ -235,13 +297,17 @@ export function discrepancyPdf(report: ReportResponse) {
   pdf.text(`Report Date: ${report.date}`, 14, 28);
 
   autoTable(pdf, {
-    startY: 36,
-    head: [[...DISCREPANCY_COLUMNS]],
-    body: discrepancyRows.map((row) => discrepancyRowValues(row, "—")),
+    startY: addDiscrepancyNote(pdf),
+    head: [[...DELIVERY_HISTORY_COLUMNS]],
+    body: historyRows.map((row) => deliveryHistoryRowValues(row, "—")),
     styles: {
       fontSize: 8,
     },
   });
+
+  if (results.length > 0) {
+    addLineResultsSection(pdf, results);
+  }
 
   addNotReceivedSection(pdf, report, 8);
 
@@ -260,7 +326,7 @@ export function fullReportPdf(report: ReportResponse, formatDateTime: FormatDate
   pdf.text(`Report Date: ${report.date}`, 14, 28);
 
   autoTable(pdf, {
-    startY: 36,
+    startY: addDiscrepancyNote(pdf),
     head: [[...FULL_REPORT_COLUMNS]],
     // An empty EP Kasser is "" (an empty cell), never 0.
     body: report.rows.map((row) => fullReportRowValues(row, formatDateTime, "—")),

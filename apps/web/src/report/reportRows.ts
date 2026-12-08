@@ -165,7 +165,9 @@ export function fullReportRowValues(
 
 // ---------- Not received ----------
 
-export const NOT_RECEIVED_TITLE = "Not Received";
+// Shown as "Expected, Not Entered" so the section isn't read as "the quantity
+// still missing": it only lists expected lines with nothing entered today.
+export const NOT_RECEIVED_TITLE = "Expected, Not Entered";
 
 export const NOT_RECEIVED_EXPLANATION =
   "PO lines expected on this date with quantity outstanding and no delivery entered on this date. " +
@@ -180,7 +182,8 @@ export const NOT_RECEIVED_COLUMNS = [
   "Product",
   "Ordered",
   "Previously Received",
-  "Outstanding",
+  // Outstanding when the report was generated (not before a delivery).
+  "Outstanding Now",
   "Delivered",
 ] as const;
 
@@ -214,6 +217,19 @@ export function notReceivedTotals(lines: NotReceivedLine[]) {
   };
 }
 
+// ---------- Historical discrepancies vs. current outstanding ----------
+
+// Shown with the delivery rows (screen and exports). A discrepancy is fixed
+// at the time of its delivery: a later delivery that makes up a shortage does
+// not change it.
+export const DISCREPANCY_NOTE =
+  "Discrepancies record differences at the time of each delivery. They do not necessarily represent the quantity currently outstanding.";
+
+export const TOTAL_DELIVERED_LABEL = "Total Delivered (all deliveries)";
+
+export const TOTAL_DELIVERED_NOTE =
+  "Every delivery on this date, including deliveries without a discrepancy.";
+
 // The summary table (screen cards, summary Excel and summary PDF): the
 // existing five figures, then the not-received figures.
 export function summaryTableRows(report: ReportResponse): [string, number][] {
@@ -222,16 +238,135 @@ export function summaryTableRows(report: ReportResponse): [string, number][] {
   return [
     ["Total POs", report.summary.totalPurchaseOrders],
     ["Total Items", report.summary.totalItems],
-    ["Total Delivered", report.summary.totalDelivered],
+    [TOTAL_DELIVERED_LABEL, report.summary.totalDelivered],
     ["Total EP Kasser", report.summary.totalEpKasser],
     ["Total Discrepancies", report.summary.totalDiscrepancies],
-    ["Total Not Received Lines", totals.lines],
-    ["Total Not Received Outstanding Qty", totals.outstanding],
+    [`Total ${NOT_RECEIVED_TITLE} Lines`, totals.lines],
+    [`Total ${NOT_RECEIVED_TITLE} Outstanding Qty`, totals.outstanding],
   ];
 }
 
 export function isDiscrepancy(row: ReportRow) {
   return row.difference !== 0;
+}
+
+// ---------- Delivery history of lines with a discrepancy ----------
+
+// Total delivered on the line up to and including this delivery. The API
+// sends it; older responses without it fall back to the same sum.
+function receivedThrough(row: ReportRow) {
+  return row.totalReceived ?? row.previouslyReceived + row.quantityReceived;
+}
+
+// What this delivery did, in words. "Completed outstanding" is a delivery
+// without a discrepancy that left nothing outstanding after an earlier one.
+export function deliveryResult(row: ReportRow) {
+  if (row.difference < 0) {
+    return "Short delivery";
+  }
+
+  if (row.difference > 0) {
+    return "Over delivery";
+  }
+
+  if (row.previouslyReceived > 0 && receivedThrough(row) >= row.quantityOrdered) {
+    return "Completed outstanding";
+  }
+
+  return "As expected";
+}
+
+// Every delivery on the report date of each PO line that had a discrepancy
+// that day, including deliveries without one (for example the delivery that
+// made up a shortage). Grouped by PO and line, each line's deliveries in the
+// order they were saved. Discrepancies are still counted with isDiscrepancy.
+export function deliveryHistoryRows(report: Pick<ReportResponse, "rows">) {
+  const linesWithDiscrepancy = new Set(
+    report.rows.filter(isDiscrepancy).map((row) => row.purchaseOrderItemId),
+  );
+
+  return report.rows
+    .filter((row) => linesWithDiscrepancy.has(row.purchaseOrderItemId))
+    .sort(
+      (a, b) =>
+        a.poNumber.localeCompare(b.poNumber) ||
+        a.purchaseOrderItemId - b.purchaseOrderItemId ||
+        a.receivingId - b.receivingId,
+    );
+}
+
+export const DELIVERY_HISTORY_COLUMNS = [...DISCREPANCY_COLUMNS, "Delivery Result"] as const;
+
+export function deliveryHistoryRowValues(row: ReportRow, noCode = ""): CellValue[] {
+  return [...discrepancyRowValues(row, noCode), deliveryResult(row)];
+}
+
+export const LINE_RESULTS_TITLE = "Line Results";
+
+export const LINE_RESULTS_EXPLANATION =
+  "Cumulative result of each line above after its last delivery on this date.";
+
+export type LineResult = {
+  poNumber: string;
+  supplier: string;
+  articleNumber: string;
+  product: string;
+  quantityOrdered: number;
+  totalReceived: number;
+  finalOutstanding: number;
+  finalDifference: number;
+};
+
+// One result per PO line in `rows`, from the line's last delivery among them.
+export function lineResults(rows: ReportRow[]): LineResult[] {
+  const lastByLine = new Map<number, ReportRow>();
+
+  for (const row of rows) {
+    const current = lastByLine.get(row.purchaseOrderItemId);
+
+    if (!current || row.receivingId > current.receivingId) {
+      lastByLine.set(row.purchaseOrderItemId, row);
+    }
+  }
+
+  return [...lastByLine.values()].map((row) => {
+    const totalReceived = receivedThrough(row);
+
+    return {
+      poNumber: row.poNumber,
+      supplier: row.supplier,
+      articleNumber: row.articleNumber,
+      product: row.product,
+      quantityOrdered: row.quantityOrdered,
+      totalReceived,
+      finalOutstanding: Math.max(row.quantityOrdered - totalReceived, 0),
+      finalDifference: totalReceived - row.quantityOrdered,
+    };
+  });
+}
+
+export const LINE_RESULTS_COLUMNS = [
+  "PO Number",
+  "Supplier",
+  "Article",
+  "Product",
+  "Total Ordered",
+  "Total Received",
+  "Final Outstanding",
+  "Final Difference",
+] as const;
+
+export function lineResultValues(result: LineResult): CellValue[] {
+  return [
+    result.poNumber,
+    result.supplier,
+    result.articleNumber,
+    result.product,
+    result.quantityOrdered,
+    result.totalReceived,
+    result.finalOutstanding,
+    result.finalDifference,
+  ];
 }
 
 export function formatSignedDifference(difference: number) {
