@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -11,6 +11,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { LoginError } from "@/auth/authContext";
 import { useAuth } from "@/auth/useAuth";
+import { FORGOT_PASSWORD_PATH } from "@/passwordReset/passwordResetRules";
 
 function LoginPage() {
   const { state, login } = useAuth();
@@ -98,6 +99,14 @@ function LoginPage() {
                 disabled={submitting}
                 required
               />
+              <div className="flex justify-end">
+                <Link
+                  to={FORGOT_PASSWORD_PATH}
+                  className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  Forgot password?
+                </Link>
+              </div>
             </div>
 
             {error && (

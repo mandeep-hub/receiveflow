@@ -19,12 +19,26 @@ export type AuthConfig = {
   trustProxyHops: number;
   loginMaxFailures: number;
   loginWindowMs: number;
+  passwordResetTtlSeconds: number;
+  // Reset-link requests, counted per email and per client address.
+  passwordResetRequestsPerEmail: number;
+  passwordResetRequestsPerIp: number;
+  passwordResetRequestWindowMs: number;
+  // Failed attempts to use a reset link, per client address.
+  passwordResetConfirmMaxFailures: number;
+  passwordResetConfirmWindowMs: number;
 };
 
 export const DEVELOPMENT_FRONTEND_ORIGIN = "http://localhost:5173";
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
 export const LOGIN_MAX_FAILURES = 10;
 export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+export const PASSWORD_RESET_TTL_SECONDS = 30 * 60;
+export const PASSWORD_RESET_REQUESTS_PER_EMAIL = 3;
+export const PASSWORD_RESET_REQUESTS_PER_IP = 20;
+export const PASSWORD_RESET_REQUEST_WINDOW_MS = 15 * 60 * 1000;
+export const PASSWORD_RESET_CONFIRM_MAX_FAILURES = 10;
+export const PASSWORD_RESET_CONFIRM_WINDOW_MS = 15 * 60 * 1000;
 
 function parseFrontendOrigin(value: string, production: boolean) {
   let url: URL;
@@ -97,5 +111,11 @@ export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig
     trustProxyHops: parseTrustProxy(env.TRUST_PROXY),
     loginMaxFailures: LOGIN_MAX_FAILURES,
     loginWindowMs: LOGIN_WINDOW_MS,
+    passwordResetTtlSeconds: PASSWORD_RESET_TTL_SECONDS,
+    passwordResetRequestsPerEmail: PASSWORD_RESET_REQUESTS_PER_EMAIL,
+    passwordResetRequestsPerIp: PASSWORD_RESET_REQUESTS_PER_IP,
+    passwordResetRequestWindowMs: PASSWORD_RESET_REQUEST_WINDOW_MS,
+    passwordResetConfirmMaxFailures: PASSWORD_RESET_CONFIRM_MAX_FAILURES,
+    passwordResetConfirmWindowMs: PASSWORD_RESET_CONFIRM_WINDOW_MS,
   };
 }

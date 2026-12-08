@@ -8,20 +8,30 @@ import { LogoutError } from "@/auth/logoutRequest";
 import { RequireAdmin } from "@/auth/RequireAdmin";
 import { RequireAuth } from "@/auth/RequireAuth";
 import { useAuth } from "@/auth/useAuth";
+import ForgotPasswordPage from "@/pages/ForgotPasswordPage";
 import LoginPage from "@/pages/LoginPage";
 import PurchaseOrdersPage from "@/pages/PurchaseOrdersPage";
 import PurchaseOrderDetailsPage from "@/pages/PurchaseOrderDetailsPage";
 import ReceivingPage from "@/pages/ReceivingPage";
 import ReportPage from "@/pages/ReportPage";
+import ResetPasswordPage from "@/pages/ResetPasswordPage";
 import UserManagementPage from "@/pages/UserManagementPage";
 import { canManageUsers } from "@/users/userRules";
+import {
+  FORGOT_PASSWORD_PATH,
+  LOGIN_PATH,
+  RESET_PASSWORD_PATH,
+} from "@/passwordReset/passwordResetRules";
 
 function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
         <Routes>
-          <Route path="/login" element={<LoginPage />} />
+          <Route path={LOGIN_PATH} element={<LoginPage />} />
+          {/* Public: used by people who can't log in. */}
+          <Route path={FORGOT_PASSWORD_PATH} element={<ForgotPasswordPage />} />
+          <Route path={RESET_PASSWORD_PATH} element={<ResetPasswordPage />} />
 
           {/* Everything else needs a logged-in user. */}
           <Route

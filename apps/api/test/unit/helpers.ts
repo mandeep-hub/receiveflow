@@ -7,12 +7,29 @@ import cors from "cors";
 import express from "express";
 import { createAuth } from "../../src/auth/index.ts";
 import type { AuthConfig } from "../../src/auth/config.ts";
+import type { PasswordResetLimiters } from "../../src/auth/passwordReset.ts";
 import type { LoginRateLimiter } from "../../src/auth/rateLimit.ts";
-import type { AuthStore, AuthUser, SessionRecord } from "../../src/auth/types.ts";
+import type {
+  AuthStore,
+  AuthUser,
+  PasswordResetTokenRecord,
+  SessionRecord,
+} from "../../src/auth/types.ts";
+import { createMemoryMailer, type Mailer } from "../../src/mail/index.ts";
+
+export type MemoryResetToken = PasswordResetTokenRecord & { requestIp: string | null };
 
 export function createMemoryStore(users: AuthUser[]) {
   const sessions: SessionRecord[] = [];
+  const resetTokens: MemoryResetToken[] = [];
   let nextSessionId = 1;
+  let nextResetTokenId = 1;
+
+  const removeWhere = <T>(list: T[], matches: (item: T) => boolean) => {
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (matches(list[index])) list.splice(index, 1);
+    }
+  };
 
   const store: AuthStore = {
     async findUserByEmail(email) {
@@ -32,13 +49,38 @@ export function createMemoryStore(users: AuthUser[]) {
       if (index !== -1) sessions.splice(index, 1);
     },
     async deleteExpiredSessions(now) {
-      for (let index = sessions.length - 1; index >= 0; index -= 1) {
-        if (sessions[index].expiresAt.getTime() <= now.getTime()) sessions.splice(index, 1);
+      removeWhere(sessions, (session) => session.expiresAt.getTime() <= now.getTime());
+    },
+    async replacePasswordResetToken(data, now) {
+      removeWhere(resetTokens, (token) => token.expiresAt.getTime() <= now.getTime());
+      removeWhere(resetTokens, (token) => token.userId === data.userId && token.usedAt === null);
+      resetTokens.push({ id: nextResetTokenId++, usedAt: null, ...data });
+    },
+    async findPasswordResetToken(tokenHash) {
+      const token = resetTokens.find((candidate) => candidate.tokenHash === tokenHash);
+      const user = token && users.find((candidate) => candidate.id === token.userId);
+      if (!token || !user) return null;
+      const { requestIp: _requestIp, ...record } = token;
+      return { token: { ...record }, user: { ...user } };
+    },
+    // Same conditions as the Prisma store; nothing changes unless all hold.
+    async completePasswordReset({ tokenId, userId, passwordHash, now }) {
+      const token = resetTokens.find((candidate) => candidate.id === tokenId && candidate.userId === userId);
+      const user = users.find((candidate) => candidate.id === userId);
+
+      if (!token || token.usedAt !== null || token.expiresAt.getTime() <= now.getTime() || !user?.active) {
+        return false;
       }
+
+      token.usedAt = now;
+      user.passwordHash = passwordHash;
+      removeWhere(sessions, (session) => session.userId === userId);
+      removeWhere(resetTokens, (candidate) => candidate.userId === userId && candidate.id !== tokenId);
+      return true;
     },
   };
 
-  return { store, users, sessions };
+  return { store, users, sessions, resetTokens };
 }
 
 // Same order as src/app.ts: trust proxy, CORS, JSON, auth routes,
@@ -48,8 +90,11 @@ export async function startTestApp(options: {
   config: AuthConfig;
   now?: () => number;
   limiter?: LoginRateLimiter;
+  passwordResetLimiters?: PasswordResetLimiters;
+  mailer?: Mailer;
 }) {
-  const auth = createAuth(options);
+  const mailer = options.mailer ?? createMemoryMailer();
+  const auth = createAuth({ ...options, mailer });
   const app = express();
 
   if (options.config.trustProxyHops > 0) {
@@ -80,7 +125,7 @@ export async function startTestApp(options: {
       server.close(() => resolve());
     });
 
-  return { port, close };
+  return { port, close, mailer, waitForPendingWork: auth.waitForPendingWork };
 }
 
 export type TestResponse = {

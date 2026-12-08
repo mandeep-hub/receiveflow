@@ -6,9 +6,9 @@
 //
 // The caller passes in the Prisma client, so this file doesn't choose a database.
 import type { PrismaClient } from "../generated/prisma/client.js";
-import { hashPassword, MAX_PASSWORD_LENGTH } from "./password.js";
+import { hashPassword, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "./password.js";
 
-export const MIN_PASSWORD_LENGTH = 12;
+export { MIN_PASSWORD_LENGTH };
 // Same limit and normalization as POST /auth/login (src/auth/index.ts).
 const MAX_EMAIL_LENGTH = 254;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

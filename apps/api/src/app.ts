@@ -6,6 +6,7 @@ import type { PurchaseOrderStatus } from "./generated/prisma/enums.js";
 import { createAuth } from "./auth/index.js";
 import { loadAuthConfig } from "./auth/config.js";
 import { prismaAuthStore } from "./auth/store.js";
+import { createMailer, loadMailConfig } from "./mail/index.js";
 import {
   createWarehouseUser,
   deactivateUser,
@@ -38,7 +39,12 @@ import {
 import { ImportRequestError } from "./purchaseOrders/importRows.js";
 
 const authConfig = loadAuthConfig();
-const auth = createAuth({ store: prismaAuthStore, config: authConfig });
+// Exported so database-backed tests (MAIL_TRANSPORT=memory) can read the
+// messages that were "sent".
+export const mailer = createMailer(loadMailConfig());
+const auth = createAuth({ store: prismaAuthStore, config: authConfig, mailer });
+// Resolves when every password-reset email started so far has been handled.
+export const waitForPendingAuthWork = auth.waitForPendingWork;
 const requireAdmin = auth.requireRole("ADMIN");
 
 const app = express();
@@ -90,8 +96,8 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Everything above is public. /auth/login is public too; every route after
-// this point needs a valid session (401 otherwise), and every state-changing
+// Everything above is public. /auth/login and /auth/password-reset/* are
+// public too; every route after this point needs a valid session (401 otherwise), and every state-changing
 // request also needs the session's CSRF token from the frontend origin (403).
 app.use(auth.router);
 app.use(auth.requireAuth);

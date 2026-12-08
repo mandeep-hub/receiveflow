@@ -122,8 +122,9 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  sessions   Session[]
-  receivings Receiving[]
+  sessions            Session[]
+  receivings          Receiving[]
+  passwordResetTokens PasswordResetToken[]
 }
 
 model Session {
@@ -136,6 +137,25 @@ model Session {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   expiresAt DateTime
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// One emailed password-reset link. A token can be used once, until expiresAt.
+// A new request deletes the user's unused tokens; a completed reset marks this
+// one used and deletes the rest.
+model PasswordResetToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // SHA-256 (hex) of the token in the emailed link; the token is never stored.
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  // Client address of the request that created the token, for auditing.
+  requestIp String?
 
   @@index([userId])
   @@index([expiresAt])

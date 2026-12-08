@@ -4,6 +4,7 @@
 // - requireCsrf: for POST/PUT/PATCH/DELETE, the Origin (when sent) must be the
 //   frontend origin and X-CSRF-Token must equal the session's token, or 403.
 // - requireRole(...roles): the logged-in user's role must be listed, or 403.
+// - Password recovery by email: see passwordReset.ts.
 //
 // Built from an AuthStore, so tests can use an in-memory store.
 import express, {
@@ -14,11 +15,17 @@ import express, {
 } from "express";
 import type { CorsOptions } from "cors";
 import type { AuthConfig } from "./config.js";
+import type { Mailer } from "../mail/index.js";
 import {
   getDummyPasswordHash,
   MAX_PASSWORD_LENGTH,
   verifyPassword,
 } from "./password.js";
+import {
+  addPasswordResetRoutes,
+  createPasswordResetLimiters,
+  type PasswordResetLimiters,
+} from "./passwordReset.js";
 import { createLoginRateLimiter, type LoginRateLimiter } from "./rateLimit.js";
 import {
   clearedSessionCookie,
@@ -50,10 +57,12 @@ export function corsOptions(config: AuthConfig): CorsOptions {
 export function createAuth(options: {
   store: AuthStore;
   config: AuthConfig;
+  mailer: Mailer;
   limiter?: LoginRateLimiter;
+  passwordResetLimiters?: PasswordResetLimiters;
   now?: () => number;
 }) {
-  const { store, config, now = Date.now } = options;
+  const { store, config, mailer, now = Date.now } = options;
   const limiter =
     options.limiter ??
     createLoginRateLimiter({
@@ -272,5 +281,24 @@ export function createAuth(options: {
     res.status(204).end();
   });
 
-  return { router, requireAuth, requireCsrf, requireRole, corsOptions: corsOptions(config) };
+  const passwordReset = addPasswordResetRoutes(router, {
+    store,
+    config,
+    mailer,
+    now,
+    limiters: options.passwordResetLimiters ?? createPasswordResetLimiters(config, now),
+    originAllowed,
+    noStore,
+    // The new password should work at once, even after earlier failed logins.
+    onPasswordReset: (email) => limiter.reset(`email:${email}`),
+  });
+
+  return {
+    router,
+    requireAuth,
+    requireCsrf,
+    requireRole,
+    corsOptions: corsOptions(config),
+    waitForPendingWork: passwordReset.waitForPendingWork,
+  };
 }

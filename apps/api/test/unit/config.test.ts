@@ -21,6 +21,17 @@ test("development defaults: local frontend origin, plain cookie name, no Secure"
   assert.equal(config.loginWindowMs, 15 * 60 * 1000);
 });
 
+test("password reset defaults: 30-minute links and their own request and attempt limits", () => {
+  const config = loadAuthConfig({});
+
+  assert.equal(config.passwordResetTtlSeconds, 30 * 60);
+  assert.equal(config.passwordResetRequestsPerEmail, 3);
+  assert.equal(config.passwordResetRequestsPerIp, 20);
+  assert.equal(config.passwordResetRequestWindowMs, 15 * 60 * 1000);
+  assert.equal(config.passwordResetConfirmMaxFailures, 10);
+  assert.equal(config.passwordResetConfirmWindowMs, 15 * 60 * 1000);
+});
+
 test("production needs an https FRONTEND_ORIGIN and uses a Secure __Host- cookie", () => {
   assert.throws(() => loadAuthConfig({ NODE_ENV: "production" }), /FRONTEND_ORIGIN must be set/);
   assert.throws(

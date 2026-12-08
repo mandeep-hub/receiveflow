@@ -453,6 +453,12 @@ export async function cleanupTrackedRecords(
       });
       expectCount("sessions", deletedSessions.count, sessionCount);
 
+      // Only this run's users can have these; deleted explicitly rather than
+      // left to the cascade, so the count is reported.
+      const deletedResetTokens = await tx.passwordResetToken.deleteMany({
+        where: { userId: { in: userIds } },
+      });
+
       const deletedUsers = await tx.user.deleteMany({
         where: {
           id: { in: userIds },
@@ -470,6 +476,7 @@ export async function cleanupTrackedRecords(
           products: deletedProducts.count,
           suppliers: deletedSuppliers.count,
           sessions: deletedSessions.count,
+          passwordResetTokens: deletedResetTokens.count,
           users: deletedUsers.count,
         },
       };

@@ -19,6 +19,7 @@ process.env.DATABASE_URL = "postgresql://unused:unused@127.0.0.1:1/receiveflow_n
 process.env.NODE_ENV = "test";
 process.env.FRONTEND_ORIGIN = FRONTEND;
 process.env.TRUST_PROXY = "0";
+process.env.MAIL_TRANSPORT = "memory";
 
 let app: import("express").Express;
 let server: Server;
@@ -140,6 +141,40 @@ test("login checks that need no database: foreign Origin 403, non-JSON 415, bad 
   assert.equal(incomplete.status, 400);
 });
 
+test("password reset routes are public and check Origin, Content-Type and input before any database work", async () => {
+  for (const [path, body] of [
+    ["/auth/password-reset/request", { email: "someone@example.test" }],
+    ["/auth/password-reset/confirm", { token: "x".repeat(43), password: "long-enough-password" }],
+  ] as const) {
+    const foreign = await request(port, path, { method: "POST", body, headers: { Origin: "https://evil.example" } });
+    assert.equal(foreign.status, 403, path);
+    assert.equal(foreign.headers["cache-control"], "private, no-store", path);
+
+    const form = await request(port, path, {
+      method: "POST",
+      rawBody: "email=a",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    });
+    assert.equal(form.status, 415, path);
+  }
+
+  const badEmail = await request(port, "/auth/password-reset/request", { method: "POST", body: { email: "nope" } });
+  assert.equal(badEmail.status, 400);
+
+  const shortPassword = await request(port, "/auth/password-reset/confirm", {
+    method: "POST",
+    body: { token: "x".repeat(43), password: "short" },
+  });
+  assert.equal(shortPassword.status, 400);
+
+  const malformedToken = await request(port, "/auth/password-reset/confirm", {
+    method: "POST",
+    body: { token: "not-a-token", password: "long-enough-password" },
+  });
+  assert.equal(malformedToken.status, 400);
+  assert.match(malformedToken.body.error, /invalid or has expired/);
+});
+
 test("CORS: only the frontend origin is approved, with credentials and the CSRF header", async () => {
   const preflight = (origin: string, path: string) =>
     request(port, path, {
@@ -151,7 +186,13 @@ test("CORS: only the frontend origin is approved, with credentials and the CSRF 
       },
     });
 
-  for (const path of ["/receivings", "/suppliers", "/auth/login"]) {
+  for (const path of [
+    "/receivings",
+    "/suppliers",
+    "/auth/login",
+    "/auth/password-reset/request",
+    "/auth/password-reset/confirm",
+  ]) {
     const allowed = await preflight(FRONTEND, path);
     assert.equal(allowed.status, 204, path);
     assert.equal(allowed.headers["access-control-allow-origin"], FRONTEND, path);

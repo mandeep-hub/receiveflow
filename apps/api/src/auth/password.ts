@@ -14,6 +14,8 @@ export const ARGON2_OPTIONS = {
 // Longer input is refused before hashing, so huge bodies can't be used to
 // make the server do expensive work.
 export const MAX_PASSWORD_LENGTH = 1024;
+// The shortest password any account may be given.
+export const MIN_PASSWORD_LENGTH = 12;
 
 export function hashPassword(password: string): Promise<string> {
   return argon2.hash(password, ARGON2_OPTIONS);
