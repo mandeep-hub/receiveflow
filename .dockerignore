@@ -1,0 +1,68 @@
+# ReceiveFlow Docker build context = repository root.
+
+# Version control
+.git
+
+# Secrets and local environment files
+**/.env
+**/.env.*
+
+# Private keys and certificates
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+
+# Dependencies: installed inside Docker images
+**/node_modules
+
+# Build output: rebuilt inside Docker images
+**/dist
+**/dist-ssr
+**/build
+**/*.tsbuildinfo
+
+# Generated Prisma Client: regenerated inside the image
+apps/api/src/generated
+
+# Tests and test output
+apps/api/test
+apps/web/test
+**/coverage
+**/.nyc_output
+**/test-results
+**/playwright-report
+
+# Logs and temporary files
+**/*.log
+**/logs
+**/tmp
+**/.tmp
+**/*.tmp
+**/*.swp
+**/*.swo
+
+# Local database files and dumps
+# Do not exclude *.sql: Prisma migration SQL files must remain available.
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.dump
+**/*.backup
+**/pgdata
+**/postgres-data
+
+# Editors, OS and local tools
+**/.vscode
+**/.idea
+**/.DS_Store
+**/Thumbs.db
+**/.claude
+
+# Docker configuration files are not needed inside application images
+**/Dockerfile*
+**/.dockerignore
+**/compose*.yaml
+**/compose*.yml
+**/docker-compose*.yaml
+**/docker-compose*.yml
