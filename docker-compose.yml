@@ -71,6 +71,10 @@ services:
     # A small init process forwards stop signals and reaps child processes,
     # so the API shuts down promptly on `docker compose stop`.
     init: true
+    # The API waits up to 8 seconds for active requests on shutdown
+    # (SHUTDOWN_TIMEOUT_MS in apps/api/src/startServer.ts); this must stay
+    # longer than that, or Docker kills it before it has finished.
+    stop_grace_period: 15s
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       FRONTEND_ORIGIN: http://localhost:${WEB_HOST_PORT:-8080}

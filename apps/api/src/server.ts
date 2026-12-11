@@ -1,5 +1,6 @@
 import app from "./app.js";
-import { parsePort, startServer } from "./startServer.js";
+import prisma from "./lib/prisma.js";
+import { installGracefulShutdown, parsePort, startServer } from "./startServer.js";
 
 let port: number;
 
@@ -10,4 +11,8 @@ try {
   process.exit(1);
 }
 
-startServer(app, port);
+const server = startServer(app, port);
+
+// SIGTERM (docker stop) or SIGINT (Ctrl+C): finish active requests, then
+// close the database connections before exiting.
+installGracefulShutdown(server, { onClosed: () => prisma.$disconnect() });
