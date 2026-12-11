@@ -1,0 +1,107 @@
+# syntax=docker/dockerfile:1
+#
+# ReceiveFlow API image. Build from the REPOSITORY ROOT, because the Prisma CLI,
+# prisma.config.ts and prisma/ live there:
+#
+#   docker build -f apps/api/Dockerfile -t receiveflow-api .                    # runtime (default)
+#   docker build -f apps/api/Dockerfile --target migrate -t receiveflow-migrate .
+#
+# The root and apps/api are separate Yarn 1 projects with their own lockfiles,
+# so each is installed on its own. No .env file is ever copied: .dockerignore
+# excludes them, and every setting (DATABASE_URL, FRONTEND_ORIGIN, ...) comes
+# from the container environment at run time.
+
+ARG NODE_IMAGE=node:22-bookworm-slim
+
+# ---------------------------------------------------------------------------
+# base: Node.js 22 (with Yarn 1.22) and the repository layout under /app.
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS base
+WORKDIR /app
+# No Prisma update checks or telemetry calls from the CLI during builds/migrations.
+ENV CHECKPOINT_DISABLE=1
+
+# ---------------------------------------------------------------------------
+# root-deps: the root Yarn project, including devDependencies, for the Prisma
+# CLI 7.9.1 (prisma generate / migrate deploy) and prisma.config.ts's imports
+# (prisma/config, dotenv). OpenSSL lets Prisma detect the platform and run its
+# schema engine, which `migrate deploy` uses.
+# ---------------------------------------------------------------------------
+FROM base AS root-deps
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssl \
+ && rm -rf /var/lib/apt/lists/*
+COPY package.json yarn.lock ./
+RUN yarn install --frozen-lockfile --non-interactive --network-timeout 600000 \
+ && yarn cache clean
+
+# ---------------------------------------------------------------------------
+# api-deps: every API dependency, including TypeScript, to compile the API.
+# Installed here, for Linux, never copied from the developer's machine.
+# ---------------------------------------------------------------------------
+FROM base AS api-deps
+COPY apps/api/package.json apps/api/yarn.lock apps/api/
+RUN cd apps/api \
+ && yarn install --frozen-lockfile --non-interactive --network-timeout 600000 \
+ && yarn cache clean
+
+# ---------------------------------------------------------------------------
+# api-prod-deps: only the API's runtime dependencies (express, cors, argon2,
+# @prisma/client, @prisma/adapter-pg, pg, dotenv), for the runtime image.
+# ---------------------------------------------------------------------------
+FROM base AS api-prod-deps
+COPY apps/api/package.json apps/api/yarn.lock apps/api/
+RUN cd apps/api \
+ && yarn install --frozen-lockfile --production --non-interactive --network-timeout 600000 \
+ && yarn cache clean
+
+# ---------------------------------------------------------------------------
+# build: generate the Prisma Client, then compile the API with tsc.
+# ---------------------------------------------------------------------------
+FROM root-deps AS build
+COPY --from=api-deps /app/apps/api/node_modules apps/api/node_modules
+COPY prisma.config.ts ./
+COPY prisma ./prisma
+COPY apps/api/package.json apps/api/yarn.lock apps/api/tsconfig.json apps/api/
+COPY apps/api/src apps/api/src
+# prisma.config.ts reads DATABASE_URL, but `prisma generate` never connects.
+# The placeholder exists only for this one command and is not stored in the
+# image; the real address is given when a container runs.
+RUN DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder" \
+    node_modules/.bin/prisma generate
+RUN cd apps/api && yarn build
+
+# ---------------------------------------------------------------------------
+# migrate: one-off image that applies committed migrations to the database in
+# DATABASE_URL (`prisma migrate deploy`; never `migrate dev`). It only runs
+# when started explicitly, e.g. as a separate Compose service.
+# ---------------------------------------------------------------------------
+FROM root-deps AS migrate
+COPY prisma.config.ts ./
+COPY prisma ./prisma
+USER node
+CMD ["node_modules/.bin/prisma", "migrate", "deploy"]
+
+# ---------------------------------------------------------------------------
+# runtime (default target): compiled API + production dependencies only.
+# No Prisma CLI, no TypeScript, no tsx, no source files, no .env.
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app/apps/api
+# Internal port; override with PORT if ever needed. NODE_ENV is deliberately
+# not set here: "production" requires an https FRONTEND_ORIGIN, so it is chosen
+# per environment (Compose / Azure), not baked into the image.
+ENV PORT=3000
+# package.json is needed at run time: "type": "module" makes dist/*.js ES modules.
+COPY apps/api/package.json ./
+COPY --from=api-prod-deps /app/apps/api/node_modules ./node_modules
+COPY --from=build /app/apps/api/dist ./dist
+# Files stay owned by root and read-only for the app; it never writes to disk.
+USER node
+EXPOSE 3000
+# The slim image has no curl or wget, so the healthcheck uses Node itself.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+# Run node directly (not `yarn start`) so it receives stop signals. Use
+# `init: true` in Compose (or `docker run --init`) for clean, fast shutdown.
+CMD ["node", "dist/server.js"]
