@@ -8,7 +8,7 @@
 //     verified separately, before any test record is created.
 // Every record is tagged with this run's tag and cleaned up by exact id.
 // Requests are made as a logged-in WAREHOUSE test user (session cookie and
-// CSRF token), as the frontend does.
+// CSRF token), as the frontend does; only the Excel import needs an ADMIN.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import type { Server } from "node:http";
@@ -61,6 +61,9 @@ const INVALID_QUANTITIES = [
 
 let warehouseUser: { id: number; email: string };
 let warehouseSession: TestSession;
+let adminSession: TestSession;
+let supplierCode = "";
+let articleNumber = "";
 let scanArticleNumber = "";
 
 // "session" (default): cookie and CSRF token; "no-csrf": cookie only;
@@ -172,7 +175,7 @@ before(async () => {
   });
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  // 4. A tagged WAREHOUSE user, logged in through the API.
+  // 4. Tagged WAREHOUSE and ADMIN users, logged in through the API.
   const warehouse = await createTestUser(db, tracker, {
     label: "warehouse",
     role: "WAREHOUSE",
@@ -180,11 +183,19 @@ before(async () => {
   });
   warehouseUser = warehouse;
   warehouseSession = await loginAs(baseUrl, warehouse);
+  const admin = await createTestUser(db, tracker, {
+    label: "admin",
+    role: "ADMIN",
+    password: randomTestPassword(),
+  });
+  adminSession = await loginAs(baseUrl, admin);
 
   // 5. Test records, all tagged with this run's tag.
   const supplier = await createSupplier(db, tracker);
   const product = await createProduct(db, tracker);
   const scanProduct = await createProduct(db, tracker, "SCAN");
+  supplierCode = supplier.code;
+  articleNumber = product.articleNumber;
   scanArticleNumber = scanProduct.articleNumber;
   const shared = { supplierId: supplier.id, productId: product.id, quantityOrdered: 10 };
 
@@ -683,6 +694,101 @@ test("the report keeps a line entered as 0 apart from a line not entered", async
     false,
   );
   assert.ok(report.body.summary.totalNotReceived >= 1);
+});
+
+// Imports a one-line PO of 10 through the API, as the Excel import does.
+async function importPo(suffix: string, expectedDeliveryDate: string): Promise<TestPo> {
+  const poNumber = `${tracker.tag}-${suffix}`;
+  const response = await fetch(`${baseUrl}/purchase-orders/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders(adminSession) },
+    body: JSON.stringify({
+      rows: [
+        {
+          rowNumber: 2,
+          poNumber,
+          supplierCode,
+          articleNumber,
+          quantityOrdered: 10,
+          orderDate: "2001-03-01",
+          expectedDeliveryDate,
+        },
+      ],
+    }),
+  });
+
+  const saved = await db!.purchaseOrder.findUnique({ where: { poNumber }, include: { items: true } });
+
+  // Track before any assertion, so a failing test can't leave an untracked row.
+  if (saved) {
+    tracker.purchaseOrderIds.push(saved.id);
+  }
+
+  assert.equal(response.status, 201, await response.text());
+  assert.ok(saved, "the imported PO must be saved");
+  assert.equal(saved.source, "EXCEL");
+  assert.equal(saved.items.length, 1);
+
+  return { id: saved.id, itemId: saved.items[0].id, itemIds: [saved.items[0].id] };
+}
+
+// The PO's "Expected, Not Entered" lines on a day, as
+// [line id, ordered, previously received, outstanding].
+async function notEnteredLines(po: TestPo, day: string) {
+  const report = await getJson(`/receivings/report?date=${day}`);
+  assert.equal(report.status, 200);
+  assert.equal(report.body.summary.totalNotReceived, report.body.notReceived.length);
+  assert.equal(
+    report.body.rows.some((row: { purchaseOrderId: number }) => row.purchaseOrderId === po.id),
+    false,
+    `the PO must have no delivery on ${day}`,
+  );
+
+  return report.body.notReceived
+    .filter((line: { purchaseOrderId: number }) => line.purchaseOrderId === po.id)
+    .map(
+      (line: {
+        purchaseOrderItemId: number;
+        quantityOrdered: number;
+        previouslyReceived: number;
+        quantityExpected: number;
+      }) => [line.purchaseOrderItemId, line.quantityOrdered, line.previouslyReceived, line.quantityExpected],
+    );
+}
+
+test("an imported PO with nothing received is expected, not entered, with its full quantity", async () => {
+  const po = await importPo("IMPORT-EXPECTED", "2001-03-14");
+  await assertPurchaseOrderState(po, { status: "OPEN", receivings: 0, totalReceived: 0 });
+
+  assert.deepEqual(await notEnteredLines(po, "2001-03-14"), [[po.itemId, 10, 0, 10]]);
+
+  // Only on its expected date.
+  assert.deepEqual(await notEnteredLines(po, "2001-03-13"), []);
+  assert.deepEqual(await notEnteredLines(po, "2001-03-15"), []);
+});
+
+test("an imported PO partly received early is expected, not entered, with only the rest", async () => {
+  const po = await importPo("IMPORT-EARLY-PARTIAL", "2001-03-14");
+  const body = await expectSaved(oneLine(po, { quantityReceived: 4, ...SHORT }));
+  await setReceivedAt(body.id, "2001-03-12T09:00:00.000Z");
+  await assertPurchaseOrderState(po, { status: "PARTIALLY_RECEIVED", receivings: 1, totalReceived: 4 });
+
+  assert.deepEqual(await notEnteredLines(po, "2001-03-14"), [[po.itemId, 10, 4, 6]]);
+});
+
+test("an imported PO fully received early is not listed as expected, not entered", async () => {
+  const po = await importPo("IMPORT-EARLY-FULL", "2001-03-14");
+  const body = await expectSaved(oneLine(po, { quantityReceived: 10 }));
+  await setReceivedAt(body.id, "2001-03-12T09:00:00.000Z");
+  await assertPurchaseOrderState(po, { status: "RECEIVED", receivings: 1, totalReceived: 10 });
+
+  assert.deepEqual(await notEnteredLines(po, "2001-03-14"), []);
+
+  // The delivery is reported on the day it arrived instead.
+  const early = await getJson("/receivings/report?date=2001-03-12");
+  assert.equal(early.status, 200);
+  const [row] = rowsFor(early.body, body.id);
+  assert.equal(row?.quantityReceived, 10);
 });
 
 test("the report refuses malformed and impossible dates", async () => {
