@@ -6,7 +6,7 @@ import type { PurchaseOrderStatus } from "./generated/prisma/enums.js";
 import { createAuth } from "./auth/index.js";
 import { loadAuthConfig } from "./auth/config.js";
 import { prismaAuthStore } from "./auth/store.js";
-import { createMailer, loadMailConfig } from "./mail/index.js";
+import { createMailer, deliversEmail, loadMailConfig } from "./mail/index.js";
 import {
   createWarehouseUser,
   deactivateUser,
@@ -39,10 +39,18 @@ import {
 import { ImportRequestError } from "./purchaseOrders/importRows.js";
 
 const authConfig = loadAuthConfig();
+const mailConfig = loadMailConfig();
 // Exported so database-backed tests (MAIL_TRANSPORT=memory) can read the
 // messages that were "sent".
-export const mailer = createMailer(loadMailConfig());
-const auth = createAuth({ store: prismaAuthStore, config: authConfig, mailer });
+export const mailer = createMailer(mailConfig);
+const auth = createAuth({
+  store: prismaAuthStore,
+  config: authConfig,
+  mailer,
+  // With MAIL_TRANSPORT=disabled no reset link could arrive, so the
+  // Forgot Password page tells users to contact an administrator instead.
+  passwordResetByEmail: deliversEmail(mailConfig),
+});
 // Resolves when every password-reset email started so far has been handled.
 export const waitForPendingAuthWork = auth.waitForPendingWork;
 const requireAdmin = auth.requireRole("ADMIN");

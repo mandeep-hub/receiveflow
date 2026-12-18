@@ -1,7 +1,7 @@
 // The password reset API calls. `send` is apiFetch in the app
 // (src/api/passwordReset.ts); tests pass their own. These endpoints need no
 // session, and a 401 from /auth/* never ends one (see src/api/client.ts).
-import { RESET_LINK_UNUSABLE } from "./passwordResetRules.ts";
+import { RESET_BY_EMAIL_UNAVAILABLE, RESET_LINK_UNUSABLE } from "./passwordResetRules.ts";
 
 type Send = (path: string, init?: RequestInit) => Promise<Response>;
 
@@ -15,6 +15,20 @@ export type ResetConfirmResult =
 
 // A failed reset-link request, with a message that can be shown as is.
 export class PasswordResetRequestError extends Error {}
+
+// The server can't send email at all, so no link can be requested.
+export class PasswordResetUnavailableError extends PasswordResetRequestError {
+  constructor() {
+    super(RESET_BY_EMAIL_UNAVAILABLE);
+  }
+}
+
+// The API's own marker that email is switched off, as opposed to a 503 from a
+// proxy or an overloaded server.
+async function saysUnavailable(response: Response): Promise<boolean> {
+  const body: unknown = await response.json().catch(() => null);
+  return (body as { available?: unknown } | null)?.available === false;
+}
 
 function postJson(send: Send, path: string, body: unknown) {
   return send(path, {
@@ -32,6 +46,17 @@ async function errorMessage(response: Response): Promise<string | null> {
 }
 
 export function createPasswordResetApi(send: Send) {
+  // False only when the API says reset links can't be emailed. Any other
+  // answer, or none, keeps the form: the request endpoint has the final say.
+  async function isAvailable(): Promise<boolean> {
+    try {
+      const response = await send("/auth/password-reset/availability");
+      return !(response.ok && (await saysUnavailable(response)));
+    } catch {
+      return true;
+    }
+  }
+
   // Resolves when the API accepted the request. What happens next (and
   // whether the account exists) is never reported back.
   async function requestReset(email: string): Promise<void> {
@@ -45,6 +70,10 @@ export function createPasswordResetApi(send: Send) {
 
     if (response.ok) {
       return;
+    }
+
+    if (response.status === 503 && (await saysUnavailable(response.clone()))) {
+      throw new PasswordResetUnavailableError();
     }
 
     const message = await errorMessage(response);
@@ -86,5 +115,5 @@ export function createPasswordResetApi(send: Send) {
     return { ok: false, linkUnusable: false, message: "Changing the password failed. Please try again." };
   }
 
-  return { requestReset, confirmReset };
+  return { isAvailable, requestReset, confirmReset };
 }

@@ -20,6 +20,10 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 // Shown after every accepted request, whether or not the account exists.
 export const RESET_REQUEST_SENT =
   "If an active account uses this email address, we have sent it a link to reset the password. The link expires in 30 minutes. Check your inbox and spam folder.";
+// Shown instead of the form when the server can't send email
+// (MAIL_TRANSPORT=disabled), so nobody waits for a link that never comes.
+export const RESET_BY_EMAIL_UNAVAILABLE =
+  "Password reset by email is not available. Contact your ReceiveFlow administrator to have your password reset.";
 export const RESET_LINK_UNUSABLE =
   "This password reset link is invalid, has expired or has already been used. Please request a new one.";
 export const RESET_LINK_MISSING =

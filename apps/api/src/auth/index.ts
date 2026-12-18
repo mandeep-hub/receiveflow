@@ -60,9 +60,12 @@ export function createAuth(options: {
   mailer: Mailer;
   limiter?: LoginRateLimiter;
   passwordResetLimiters?: PasswordResetLimiters;
+  // False when no email can be delivered (MAIL_TRANSPORT=disabled): reset
+  // links are then not offered at all. Default true.
+  passwordResetByEmail?: boolean;
   now?: () => number;
 }) {
-  const { store, config, mailer, now = Date.now } = options;
+  const { store, config, mailer, now = Date.now, passwordResetByEmail = true } = options;
   const limiter =
     options.limiter ??
     createLoginRateLimiter({
@@ -287,6 +290,7 @@ export function createAuth(options: {
     mailer,
     now,
     limiters: options.passwordResetLimiters ?? createPasswordResetLimiters(config, now),
+    emailAvailable: passwordResetByEmail,
     originAllowed,
     noStore,
     // The new password should work at once, even after earlier failed logins.

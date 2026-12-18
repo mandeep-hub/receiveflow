@@ -11,7 +11,10 @@
 # excludes them, and every setting (DATABASE_URL, FRONTEND_ORIGIN, ...) comes
 # from the container environment at run time.
 
-ARG NODE_IMAGE=node:22-bookworm-slim
+# Base images: version tag for readability, digest for what is built (a
+# multi-platform index, checked against Docker Hub on 2026-12-18). Update both
+# deliberately; docs/ci-cd.md, "Updating pinned versions".
+ARG NODE_IMAGE=node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 
 # ---------------------------------------------------------------------------
 # base: Node.js 22 (with Yarn 1.22) and the repository layout under /app.

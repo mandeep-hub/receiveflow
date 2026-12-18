@@ -60,6 +60,13 @@ export function loadMailConfig(env: NodeJS.ProcessEnv = process.env): MailConfig
   return { transport };
 }
 
+// Whether users can receive email from this transport, and so whether password
+// reset by email is offered. "console" counts: in development the link is read
+// from the API's console.
+export function deliversEmail(config: MailConfig): boolean {
+  return config.transport !== "disabled";
+}
+
 export type MemoryMailer = Mailer & { transport: "memory"; sent: MailMessage[] };
 
 export function createMemoryMailer(): MemoryMailer {

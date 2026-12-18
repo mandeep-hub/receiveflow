@@ -16,6 +16,13 @@ const urlFor = (host: string, path = "receiveflow_test", scheme = "postgresql") 
   `${scheme}://${CREDENTIALS}@${host}/${path}`;
 
 const SAFE_URL = urlFor("127.0.0.1:5432");
+
+// The app's own login, for TEST_APP_DATABASE_URL.
+const APP_USER = "guard_app_login";
+const APP_PASSWORD = "dummy-app-secret";
+const appUrlFor = (host = "127.0.0.1:5432", path = "receiveflow_test", user = APP_USER) =>
+  `postgresql://${user}:${APP_PASSWORD}@${host}/${path}`;
+const APP_URL = appUrlFor();
 const DEV_URL = urlFor("127.0.0.1:5432", "receiveflow");
 
 // Runs only the guard, then reports what it left behind.
@@ -23,6 +30,7 @@ const CHILD_SCRIPT = `
 const marker = globalThis[Symbol.for("receiveflow.testDatabaseGuard")];
 console.log("GUARD_PASSED");
 console.log("DATABASE_URL_MATCHES_TEST=" + (process.env.DATABASE_URL === process.env.TEST_DATABASE_URL));
+console.log("DATABASE_URL_MATCHES_APP=" + (process.env.DATABASE_URL === process.env.TEST_APP_DATABASE_URL));
 console.log("MARKER=" + JSON.stringify(marker));
 console.log("MARKER_FROZEN=" + Object.isFrozen(marker));
 `;
@@ -31,6 +39,8 @@ type GuardEnv = {
   TEST_DATABASE_URL?: string;
   DATABASE_URL?: string;
   TEST_DATABASE_ALLOWED_HOSTS?: string;
+  TEST_APP_DATABASE_URL?: string;
+  TEST_REQUIRE_APP_ROLE?: string;
 };
 
 function runGuard(env: GuardEnv) {
@@ -40,6 +50,8 @@ function runGuard(env: GuardEnv) {
   delete childEnv.TEST_DATABASE_URL;
   delete childEnv.DATABASE_URL;
   delete childEnv.TEST_DATABASE_ALLOWED_HOSTS;
+  delete childEnv.TEST_APP_DATABASE_URL;
+  delete childEnv.TEST_REQUIRE_APP_ROLE;
   delete childEnv.NODE_TEST_CONTEXT;
   Object.assign(childEnv, env);
 
@@ -59,7 +71,7 @@ function runGuard(env: GuardEnv) {
 
   const output = `${result.stdout}${result.stderr}`;
 
-  for (const secret of [DUMMY_PASSWORD, DUMMY_USER]) {
+  for (const secret of [DUMMY_PASSWORD, DUMMY_USER, APP_PASSWORD, APP_USER]) {
     assert.ok(!output.includes(secret), "guard output must never contain URL credentials");
   }
 
@@ -256,4 +268,115 @@ test("passes with a configured host such as a CI service name", () => {
     TEST_DATABASE_URL: urlFor("postgres:5432"),
     TEST_DATABASE_ALLOWED_HOSTS: " postgres , localhost ",
   });
+});
+
+// --- TEST_APP_DATABASE_URL: the app under test with its own login ------------------
+
+function assertPassedWithAppLogin(env: GuardEnv) {
+  const result = runGuard(env);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /GUARD_PASSED/);
+  assert.match(result.stdout, /DATABASE_URL_MATCHES_APP=true/, "the app uses TEST_APP_DATABASE_URL");
+  assert.match(result.stdout, /DATABASE_URL_MATCHES_TEST=false/, "not the fixtures' login");
+  assert.match(result.stdout, /MARKER=\{"databaseName":"receiveflow_test"\}/);
+  assert.match(result.stdout, /MARKER_FROZEN=true/);
+}
+
+test("passes with a separate app login and points DATABASE_URL at it", () => {
+  assertPassedWithAppLogin({ TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: APP_URL });
+});
+
+test("passes when DATABASE_URL already equals TEST_APP_DATABASE_URL", () => {
+  assertPassedWithAppLogin({ TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: APP_URL, DATABASE_URL: APP_URL });
+});
+
+test("an explicit 5432 and the default port count as the same port", () => {
+  assertPassedWithAppLogin({ TEST_DATABASE_URL: urlFor("localhost"), TEST_APP_DATABASE_URL: appUrlFor("localhost:5432") });
+});
+
+test("passes with TEST_REQUIRE_APP_ROLE=1 when the app login is set", () => {
+  assertPassedWithAppLogin({ TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: APP_URL, TEST_REQUIRE_APP_ROLE: "1" });
+});
+
+test("without TEST_APP_DATABASE_URL nothing changes, also with TEST_REQUIRE_APP_ROLE 0 or empty", () => {
+  for (const value of [undefined, "", "0"]) {
+    assertPassed({ TEST_DATABASE_URL: SAFE_URL, ...(value === undefined ? {} : { TEST_REQUIRE_APP_ROLE: value }) });
+  }
+});
+
+test("TEST_REQUIRE_APP_ROLE=1 refuses to run without TEST_APP_DATABASE_URL", () => {
+  assertRefused(
+    { TEST_DATABASE_URL: SAFE_URL, TEST_REQUIRE_APP_ROLE: "1" },
+    /TEST_REQUIRE_APP_ROLE=1 but TEST_APP_DATABASE_URL is not set/,
+  );
+});
+
+test("TEST_REQUIRE_APP_ROLE accepts only 1, 0 or empty", () => {
+  for (const value of ["yes", "true", "2", " 1"]) {
+    assertRefused(
+      { TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: APP_URL, TEST_REQUIRE_APP_ROLE: value },
+      /TEST_REQUIRE_APP_ROLE must be 1, 0 or empty/,
+    );
+  }
+});
+
+test("TEST_APP_DATABASE_URL gets every check TEST_DATABASE_URL gets", () => {
+  const cases: [string, RegExp][] = [
+    ["", /TEST_APP_DATABASE_URL is not set/],
+    ["not a url", /TEST_APP_DATABASE_URL is not a valid URL/],
+    [`mysql://${APP_USER}:${APP_PASSWORD}@127.0.0.1:3306/receiveflow_test`, /TEST_APP_DATABASE_URL must be a postgresql:\/\/ URL/],
+    [`${APP_URL}?host=elsewhere`, /TEST_APP_DATABASE_URL must not use query parameters that change the host, port or database/],
+    [`${APP_URL}?dbname=receiveflow`, /TEST_APP_DATABASE_URL must not use query parameters/],
+    [appUrlFor("db.example.com:5432"), /TEST_APP_DATABASE_URL host is not allowed/],
+    [appUrlFor("127.0.0.1:5432", "receiveflow"), /TEST_APP_DATABASE_URL targets the development database "receiveflow"/],
+    [appUrlFor("127.0.0.1:5432", "receiveflow_production"), /TEST_APP_DATABASE_URL must target "receiveflow_test"/],
+  ];
+
+  for (const [appUrl, reason] of cases) {
+    assertRefused({ TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: appUrl }, reason, ["receiveflow_production", "db.example.com"]);
+  }
+});
+
+test("TEST_APP_DATABASE_URL must reach the same server as TEST_DATABASE_URL", () => {
+  for (const appUrl of [appUrlFor("localhost:5433"), appUrlFor("127.0.0.1:5434"), appUrlFor("127.0.0.1")]) {
+    assertRefused(
+      { TEST_DATABASE_URL: urlFor("127.0.0.1:5433"), TEST_APP_DATABASE_URL: appUrl },
+      /TEST_APP_DATABASE_URL must use the same host and port as TEST_DATABASE_URL/,
+    );
+  }
+});
+
+test("TEST_APP_DATABASE_URL must use a different user, also when spelled differently", () => {
+  for (const user of [DUMMY_USER, "guard%5Fuser", ""]) {
+    const appUrl = user === "" ? "postgresql://127.0.0.1:5432/receiveflow_test" : appUrlFor(undefined, undefined, user);
+
+    assertRefused(
+      { TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: appUrl },
+      /TEST_APP_DATABASE_URL must use a different database user than TEST_DATABASE_URL/,
+    );
+  }
+});
+
+test("TEST_APP_DATABASE_URL can't set the user in the query string", () => {
+  for (const key of ["user", "USER", "username"]) {
+    assertRefused(
+      { TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: `${APP_URL}?${key}=${DUMMY_USER}` },
+      /TEST_APP_DATABASE_URL must not set the user in query parameters/,
+    );
+  }
+});
+
+test("with an app login, DATABASE_URL must equal it, not the fixtures' login or anything else", () => {
+  for (const databaseUrl of [SAFE_URL, DEV_URL, ""]) {
+    assertRefused(
+      { TEST_DATABASE_URL: SAFE_URL, TEST_APP_DATABASE_URL: APP_URL, DATABASE_URL: databaseUrl },
+      /DATABASE_URL is set to a different database than TEST_APP_DATABASE_URL/,
+    );
+  }
+});
+
+test("TEST_DATABASE_URL is still checked first when an app login is set", () => {
+  assertRefused({ TEST_APP_DATABASE_URL: APP_URL }, /TEST_DATABASE_URL is not set/);
+  assertRefused({ TEST_DATABASE_URL: DEV_URL, TEST_APP_DATABASE_URL: APP_URL }, /targets the development database/);
 });

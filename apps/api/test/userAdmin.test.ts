@@ -14,6 +14,8 @@ import {
   UserAdminError,
 } from "../src/auth/userAdmin.ts";
 import { verifyPassword } from "../src/auth/password.ts";
+import { recoverAdminPassword } from "../src/auth/adminRecovery.ts";
+import { generateToken, hashToken } from "../src/auth/tokens.ts";
 import { disconnectTestDatabase, getTestDatabase } from "./db.ts";
 import {
   authHeaders,
@@ -340,4 +342,52 @@ test("the user routes need the CSRF token for changes", async () => {
 
   assert.equal(response.status, 403);
   assert.equal((await db.user.findUniqueOrThrow({ where: { id: target.id } })).active, true);
+});
+
+test("recover-admin-password: a new password for an active ADMIN, its sessions and reset links ended, others untouched", async () => {
+  const { admin, session } = await adminWithSession("recover-target");
+  const { session: otherSession } = await adminWithSession("recover-other");
+  const worker = await createManagedUser("recover-worker");
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+  await db.passwordResetToken.create({
+    data: { userId: admin.id, tokenHash: hashToken(generateToken()), expiresAt },
+  });
+  const workerBefore = await db.user.findUniqueOrThrow({ where: { id: worker.id } });
+  const newPassword = randomTestPassword();
+
+  const result = await recoverAdminPassword(db, { email: ` ${admin.email.toUpperCase()} `, password: newPassword });
+
+  assert.deepEqual(result, { email: admin.email, sessionsEnded: 1, resetLinksCancelled: 1 });
+  assert.equal(await sessionStatus(session), 401, "the recovered account was signed out");
+  assert.equal(await sessionStatus(otherSession), 200, "another admin stays signed in");
+  assert.equal(await db.passwordResetToken.count({ where: { userId: admin.id } }), 0);
+  assert.equal(await attemptLogin(admin.email, admin.password), 401);
+  assert.equal(await attemptLogin(admin.email, newPassword), 200);
+
+  const stored = await db.user.findUniqueOrThrow({ where: { id: admin.id } });
+  assert.equal(stored.role, "ADMIN");
+  assert.equal(stored.active, true);
+  assert.ok(await verifyPassword(stored.passwordHash, newPassword));
+  assert.deepEqual(await db.user.findUniqueOrThrow({ where: { id: worker.id } }), workerBefore);
+});
+
+test("recover-admin-password refuses WAREHOUSE and deactivated ADMIN accounts, changing nothing", async () => {
+  const worker = await createManagedUser("recover-refused-worker");
+  const inactive = await createTestUser(db, tracker, {
+    label: "recover-refused-admin",
+    role: "ADMIN",
+    password: randomTestPassword(),
+    active: false,
+  });
+
+  for (const target of [worker, inactive]) {
+    const before = await db.user.findUniqueOrThrow({ where: { id: target.id } });
+
+    await assert.rejects(
+      recoverAdminPassword(db, { email: target.email, password: randomTestPassword() }),
+      UserAdminError,
+      target.email,
+    );
+    assert.deepEqual(await db.user.findUniqueOrThrow({ where: { id: target.id } }), before, target.email);
+  }
 });

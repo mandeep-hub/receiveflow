@@ -6,8 +6,16 @@ import {
   createDisabledMailer,
   createMailer,
   createMemoryMailer,
+  deliversEmail,
   loadMailConfig,
 } from "../../src/mail/index.ts";
+
+test("only the disabled transport counts as unable to deliver email", () => {
+  assert.equal(deliversEmail({ transport: "disabled" }), false);
+  assert.equal(deliversEmail({ transport: "console" }), true);
+  assert.equal(deliversEmail({ transport: "memory" }), true);
+  assert.equal(deliversEmail(loadMailConfig({ NODE_ENV: "production", MAIL_TRANSPORT: "disabled" })), false);
+});
 
 const message = {
   to: "someone@example.test",

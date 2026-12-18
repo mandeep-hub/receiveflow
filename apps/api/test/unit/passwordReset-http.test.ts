@@ -6,6 +6,7 @@ import { loadAuthConfig, type AuthConfig } from "../../src/auth/config.ts";
 import { LOGIN_FAILED_MESSAGE } from "../../src/auth/index.ts";
 import { hashPassword, verifyPassword } from "../../src/auth/password.ts";
 import {
+  RESET_BY_EMAIL_UNAVAILABLE,
   RESET_COMPLETED,
   RESET_LINK_INVALID,
   RESET_REQUEST_ACCEPTED,
@@ -513,4 +514,94 @@ test("login still behaves as before for unknown users", async (t) => {
 
   assert.equal(response.status, 401);
   assert.deepEqual(response.body, { error: LOGIN_FAILED_MESSAGE });
+});
+
+// --- Email disabled (MAIL_TRANSPORT=disabled) -------------------------------------
+
+async function startApp(t: TestContext, memory: ReturnType<typeof createMemoryStore>, passwordResetByEmail: boolean) {
+  const mailer = createMemoryMailer();
+  const app = await startTestApp({ store: memory.store, config: developmentConfig, mailer, passwordResetByEmail });
+  t.after(app.close);
+  return { ...app, mailer };
+}
+
+test("availability says whether reset links can be emailed, and is never cached", async (t) => {
+  for (const passwordResetByEmail of [true, false]) {
+    const app = await startApp(t, createMemoryStore(testUsers()), passwordResetByEmail);
+    const response = await request(app.port, "/auth/password-reset/availability");
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { available: passwordResetByEmail });
+    assert.equal(response.headers["cache-control"], "private, no-store");
+  }
+});
+
+test("with email disabled, every request gets the same 503 and no token, email or count", async (t) => {
+  const memory = createMemoryStore(testUsers());
+  const app = await startApp(t, memory, false);
+  const replies: TestResponse[] = [];
+
+  // More than the per-email (3) and per-address (20) limits: nothing is counted.
+  for (let n = 0; n < 25; n += 1) {
+    for (const email of ["warehouse@example.test", "nobody@example.test", "inactive@example.test", "not-an-email"]) {
+      replies.push(await request(app.port, "/auth/password-reset/request", { method: "POST", body: { email } }));
+    }
+  }
+  await app.waitForPendingWork();
+
+  const comparable = (r: TestResponse) => {
+    const { date: _date, ...headers } = r.headers;
+    return { status: r.status, text: r.text, headers };
+  };
+
+  for (const reply of replies) {
+    assert.deepEqual(comparable(reply), comparable(replies[0]));
+  }
+
+  assert.equal(replies[0].status, 503);
+  assert.deepEqual(replies[0].body, { error: RESET_BY_EMAIL_UNAVAILABLE, available: false });
+  assert.equal(replies[0].headers["cache-control"], "private, no-store");
+  assert.equal(memory.resetTokens.length, 0);
+  assert.equal(app.mailer.sent.length, 0);
+});
+
+test("with email disabled, a foreign Origin (403) and non-JSON (415) are still refused first", async (t) => {
+  const app = await startApp(t, createMemoryStore(testUsers()), false);
+  const path = "/auth/password-reset/request";
+
+  const foreign = await request(app.port, path, {
+    method: "POST",
+    body: { email: "warehouse@example.test" },
+    headers: { Origin: "https://evil.example" },
+  });
+  assert.equal(foreign.status, 403);
+
+  const form = await request(app.port, path, {
+    method: "POST",
+    rawBody: "email=warehouse@example.test",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  });
+  assert.equal(form.status, 415);
+});
+
+test("a link emailed before email was disabled can still be used", async (t) => {
+  const memory = createMemoryStore(testUsers());
+  const before = await startApp(t, memory, true);
+
+  await request(before.port, "/auth/password-reset/request", {
+    method: "POST",
+    body: { email: "warehouse@example.test" },
+  });
+  await before.waitForPendingWork();
+  const token = before.mailer.sent[0].text.match(/#token=([A-Za-z0-9_-]{43})$/m)?.[1];
+  assert.ok(token);
+
+  const after = await startApp(t, memory, false);
+  const confirmed = await request(after.port, "/auth/password-reset/confirm", {
+    method: "POST",
+    body: { token, password: NEW_PASSWORD },
+  });
+
+  assert.equal(confirmed.status, 200, confirmed.text);
+  assert.ok(await verifyPassword(memory.users[0].passwordHash, NEW_PASSWORD));
 });

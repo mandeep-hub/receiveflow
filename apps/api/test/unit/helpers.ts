@@ -91,6 +91,7 @@ export async function startTestApp(options: {
   now?: () => number;
   limiter?: LoginRateLimiter;
   passwordResetLimiters?: PasswordResetLimiters;
+  passwordResetByEmail?: boolean;
   mailer?: Mailer;
 }) {
   const mailer = options.mailer ?? createMemoryMailer();

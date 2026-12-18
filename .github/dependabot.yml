@@ -1,0 +1,13 @@
+# Weekly pull requests that move the pinned GitHub Actions to newer releases,
+# keeping the full-SHA pins (Dependabot updates the SHA and the version
+# comment together). Base images and the tools downloaded in the workflows
+# are updated by hand: docs/ci-cd.md, "Updating pinned versions".
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci

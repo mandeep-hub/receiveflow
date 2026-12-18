@@ -88,6 +88,24 @@ test("Forgot Password shows an email field, a send button and a way back to logi
   assert.ok(!html.includes(rules.RESET_REQUEST_SENT), "the confirmation appears only after sending");
 });
 
+test("with email disabled, the notice asks the user to contact an administrator", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { default: ResetUnavailableNotice } = await import("../src/passwordReset/ResetUnavailableNotice.tsx");
+  const html = renderToStaticMarkup(createElement(ResetUnavailableNotice));
+
+  assert.match(html, /role="status"/);
+  assert.ok(html.includes(rules.RESET_BY_EMAIL_UNAVAILABLE));
+});
+
+test("Forgot Password checks availability and swaps the form for the notice", () => {
+  // Effects don't run in a static render, so this reads the page's source.
+  const page = readFileSync(new URL("../src/pages/ForgotPasswordPage.tsx", import.meta.url), "utf8");
+
+  assert.match(page, /passwordResetApi\.isAvailable\(\)/);
+  assert.match(page, /err instanceof PasswordResetUnavailableError/);
+  assert.match(page, /unavailable \? \(\s*<ResetUnavailableNotice \/>/);
+});
+
 test("Reset Password with a link shows the two password fields and never the token", () => {
   const html = withHash(`#token=${TOKEN}`, () => render(pages.ResetPasswordPage, "/reset-password"));
 

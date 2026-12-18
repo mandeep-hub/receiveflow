@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import {
   createPasswordResetApi,
   PasswordResetRequestError,
+  PasswordResetUnavailableError,
 } from "../src/passwordReset/passwordResetApi.ts";
 import {
   emailProblem,
@@ -14,6 +15,7 @@ import {
   newPasswordProblem,
   readResetToken,
   removeTokenFromAddressBar,
+  RESET_BY_EMAIL_UNAVAILABLE,
   RESET_LINK_UNUSABLE,
   RESET_PASSWORD_PATH,
   RESET_REQUEST_SENT,
@@ -100,6 +102,59 @@ test("a refused request shows the API's reason; other failures a fixed message",
       api.requestReset("someone@example.com"),
       (error: unknown) => error instanceof PasswordResetRequestError && error.message === message,
       message,
+    );
+  }
+});
+
+test("availability: only the API's own 'available: false' hides the form", async () => {
+  const cases: [Response | Error, boolean][] = [
+    [json(200, { available: true }), true],
+    [json(200, { available: false }), false],
+    // Anything else keeps the form; the request endpoint has the final say.
+    [json(200, {}), true],
+    [json(503, { available: false }), true],
+    [json(404, { error: "Not found" }), true],
+    [new Response("<html>bad gateway</html>", { status: 502 }), true],
+    [new TypeError("Failed to fetch"), true],
+  ];
+
+  for (const [answer, available] of cases) {
+    const calls: string[] = [];
+    const api = createPasswordResetApi(async (path) => {
+      calls.push(path);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    });
+
+    assert.equal(await api.isAvailable(), available, String(answer instanceof Error ? answer : answer.status));
+    assert.deepEqual(calls, ["/auth/password-reset/availability"]);
+  }
+});
+
+test("a request refused because email is disabled says to contact an administrator", async () => {
+  const { api } = recording(() => json(503, { error: "Server wording", available: false }));
+
+  await assert.rejects(
+    api.requestReset("someone@example.com"),
+    (error: unknown) =>
+      error instanceof PasswordResetUnavailableError &&
+      error instanceof PasswordResetRequestError &&
+      error.message === RESET_BY_EMAIL_UNAVAILABLE,
+  );
+  assert.match(RESET_BY_EMAIL_UNAVAILABLE, /not available/);
+  assert.match(RESET_BY_EMAIL_UNAVAILABLE, /administrator/);
+});
+
+test("any other 503 is an ordinary failure, not 'email disabled'", async () => {
+  for (const answer of [json(503, { error: "Busy" }), new Response("Service Unavailable", { status: 503 })]) {
+    const api = createPasswordResetApi(async () => answer);
+
+    await assert.rejects(
+      api.requestReset("someone@example.com"),
+      (error: unknown) =>
+        error instanceof PasswordResetRequestError &&
+        !(error instanceof PasswordResetUnavailableError) &&
+        error.message === "Sending the reset link failed. Please try again.",
     );
   }
 });

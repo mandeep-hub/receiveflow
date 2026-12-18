@@ -1,0 +1,324 @@
+// Static checks of the GitHub Actions workflows (.github/workflows): CI never
+// pushes, publishing is manual, main-only and confirmed, permissions are
+// minimal, actions and tools are pinned, the database tests run the app as
+// receiveflow_app, and the recorded digests are exactly the three image
+// variables of .env.production.example. No network, no Docker.
+//
+// The YAML parser is js-yaml 4, a devDependency of apps/api (as in
+// productionConfig.test.ts). It reads YAML 1.2, so the key "on" stays a string.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { REPOSITORY_ROOT } from "../permissionManifest.ts";
+
+const read = (file: string) => readFileSync(path.join(REPOSITORY_ROOT, file), "utf8");
+// From apps/api/node_modules: js-yaml is an exact devDependency of the API
+// project. It has no bundled types, hence require and this one-method type.
+const yaml = createRequire(import.meta.url)("js-yaml") as {
+  load(text: string): unknown;
+};
+
+type Step = { name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string>; if?: string; id?: string };
+type Job = {
+  name?: string;
+  if?: string;
+  env?: Record<string, string>;
+  needs?: string | string[];
+  uses?: string;
+  permissions?: Record<string, string>;
+  services?: Record<string, { image: string; env: Record<string, string>; ports: string[]; options: string }>;
+  strategy?: { matrix: { include: Record<string, string>[] } };
+  steps?: Step[];
+  "timeout-minutes"?: number;
+  "continue-on-error"?: unknown;
+};
+type Workflow = { on: Record<string, unknown>; permissions: unknown; jobs: Record<string, Job>; env?: Record<string, string> };
+
+const CI_FILE = ".github/workflows/ci.yml";
+const PUBLISH_FILE = ".github/workflows/publish.yml";
+const ci = yaml.load(read(CI_FILE)) as Workflow;
+const publish = yaml.load(read(PUBLISH_FILE)) as Workflow;
+const workflows: Record<string, Workflow> = { [CI_FILE]: ci, [PUBLISH_FILE]: publish };
+
+const stepsOf = (workflow: Workflow) => Object.values(workflow.jobs).flatMap((job) => job.steps ?? []);
+const runOf = (job: Job) => (job.steps ?? []).map((step) => step.run ?? "").join("\n");
+const envExample = new Map<string, string>(
+  read(".env.production.example")
+    .split("\n")
+    .filter((line) => /^[A-Z_]+=/.test(line))
+    .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)] as const),
+);
+
+// --- Triggers and separation --------------------------------------------------------------------
+
+test("CI runs on pull requests, pushes to main and as publish.yml's first stage; nothing else", () => {
+  assert.deepEqual(Object.keys(ci.on).sort(), ["pull_request", "push", "workflow_call"]);
+  assert.deepEqual(ci.on.push, { branches: ["main"] });
+});
+
+test("publishing is only started by hand, with a required confirmation", () => {
+  assert.deepEqual(Object.keys(publish.on), ["workflow_dispatch"]);
+  const inputs = (publish.on.workflow_dispatch as { inputs: Record<string, { required: boolean; type: string }> }).inputs;
+  assert.deepEqual(Object.keys(inputs), ["confirm"]);
+  assert.equal(inputs.confirm.required, true);
+  assert.equal(inputs.confirm.type, "string");
+});
+
+test("the guard fails unless the run is on main and confirmed with 'publish'; everything else waits for it", () => {
+  const guard = publish.jobs.guard;
+  const step = guard.steps![0];
+  assert.equal(step.env?.CONFIRM, "${{ inputs.confirm }}", "the input reaches the script as data, never pasted into it");
+  assert.ok(!step.run!.includes("${{"), "no expression inside the script");
+  assert.match(step.run!, /if \[ "\$GITHUB_REF" != "refs\/heads\/main" \]; then[\s\S]*?exit 1/);
+  assert.match(step.run!, /if \[ "\$CONFIRM" != "publish" \]; then[\s\S]*?exit 1/);
+  assert.equal(guard.if, undefined, "the guard fails visibly instead of being skipped");
+  assert.deepEqual(guard.permissions, {});
+
+  assert.equal(publish.jobs.ci.needs, "guard");
+  assert.equal(publish.jobs.ci.uses, "./.github/workflows/ci.yml");
+  assert.equal(publish.jobs.publish.needs, "ci");
+  assert.equal(publish.jobs.record.needs, "publish");
+  assert.deepEqual(Object.keys(publish.jobs).sort(), ["ci", "guard", "publish", "record"]);
+});
+
+test("CI never pushes an image and never logs in to a registry", () => {
+  for (const step of stepsOf(ci)) {
+    assert.ok(!step.uses?.startsWith("docker/login-action"), "no registry login in CI");
+    if (step.uses?.startsWith("docker/build-push-action")) {
+      assert.equal(step.with?.push, false);
+      assert.equal(step.with?.load, true);
+    }
+    assert.doesNotMatch(step.run ?? "", /docker (image )?push|docker login|ghcr\.io/);
+  }
+  for (const job of Object.values(ci.jobs)) {
+    assert.deepEqual(job.permissions, { contents: "read" }, String(job.name));
+  }
+});
+
+// --- Permissions and hardening -------------------------------------------------------------------
+
+test("no default permissions; each job has only what it needs", () => {
+  assert.deepEqual(ci.permissions, {});
+  assert.deepEqual(publish.permissions, {});
+  assert.deepEqual(publish.jobs.guard.permissions, {});
+  assert.deepEqual(publish.jobs.ci.permissions, { contents: "read" });
+  assert.deepEqual(publish.jobs.publish.permissions, {
+    contents: "read",
+    packages: "write",
+    "id-token": "write",
+    attestations: "write",
+  });
+  assert.deepEqual(publish.jobs.record.permissions, {});
+});
+
+test("no pull_request_target, no stored secrets beyond GITHUB_TOKEN, no continue-on-error", () => {
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const text = read(file);
+    assert.ok(!("pull_request_target" in workflow.on), file);
+    const secrets = [...new Set(text.match(/secrets\.[A-Za-z_]+/g) ?? [])];
+    assert.deepEqual(secrets.filter((name) => name !== "secrets.GITHUB_TOKEN"), [], file);
+    assert.doesNotMatch(text, /continue-on-error/, file);
+    assert.doesNotMatch(text, /set -x|bash -x/, file);
+  }
+  const logins = stepsOf(publish).filter((step) => step.uses?.startsWith("docker/login-action"));
+  assert.equal(logins.length, 1);
+  assert.equal(logins[0].with?.password, "${{ secrets.GITHUB_TOKEN }}");
+});
+
+test("every checkout leaves no credentials behind", () => {
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const checkouts = stepsOf(workflow).filter((step) => step.uses?.startsWith("actions/checkout@"));
+    assert.ok(checkouts.length > 0, file);
+    for (const step of checkouts) assert.equal(step.with?.["persist-credentials"], false, file);
+  }
+});
+
+test("every action is pinned to a full commit SHA with its version noted; the only local reference is ci.yml", () => {
+  for (const file of [CI_FILE, PUBLISH_FILE]) {
+    for (const line of read(file).split("\n").filter((line) => /^\s*(- )?uses:/.test(line))) {
+      const local = /uses: \.\/\.github\/workflows\/ci\.yml(\s|$)/.test(line);
+      assert.ok(local || /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(line), `${file}: ${line.trim()}`);
+    }
+  }
+});
+
+test("every downloaded tool is checked against a pinned SHA-256 before use", () => {
+  for (const file of [CI_FILE, PUBLISH_FILE]) {
+    for (const step of stepsOf(workflows[file]).filter((step) => /curl /.test(step.run ?? ""))) {
+      const downloads = [...step.run!.matchAll(/curl -sSfL -o (\S+) \\\n\s+https:\/\/github\.com\/\S+\/releases\/download\/v[\d.]+\/\S+/g)];
+      assert.ok(downloads.length > 0, String(step.name));
+      for (const [, output = ""] of downloads) {
+        assert.match(step.run!, new RegExp(`echo "[0-9a-f]{64}  ${output.replace(".", "\\.")}" \\| sha256sum -c -`), `${step.name}: ${output}`);
+      }
+      assert.match(step.run!, /^set -euo pipefail$/m, String(step.name));
+    }
+  }
+});
+
+test("matrix values and step outputs reach scripts through env, never pasted into them", () => {
+  for (const [file, workflow] of Object.entries(workflows)) {
+    for (const step of stepsOf(workflow)) {
+      assert.doesNotMatch(step.run ?? "", /\$\{\{/, `${file}: ${step.name}`);
+    }
+  }
+});
+
+// --- The database tests ------------------------------------------------------------------------------
+
+test("the CI PostgreSQL is the production image, starts receiveflow_test, and is ready only once really running", () => {
+  const service = ci.jobs.api.services!.postgres;
+  assert.equal(service.image, envExample.get("POSTGRES_IMAGE"));
+  assert.equal(service.env.POSTGRES_USER, "postgres");
+  assert.equal(service.env.POSTGRES_DB, "receiveflow_test");
+  assert.deepEqual(service.ports, ["127.0.0.1:5432:5432"], "loopback only");
+  assert.match(service.options, /--health-cmd "pg_isready -h 127\.0\.0\.1 -U postgres -d receiveflow_test"/);
+});
+
+test("database preparation: roles.sql as postgres, migrations and grants.sql as receiveflow_owner, the app as receiveflow_app", () => {
+  const step = ci.jobs.api.steps!.find((step) => step.run?.includes("roles.sql"))!;
+  const run = step.run!;
+  assert.match(run, /^set -euo pipefail$/m);
+  const commands = run.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+  assert.doesNotMatch(commands, /GITHUB_ENV|GITHUB_OUTPUT|tee |> *[^&/ ]*\.env\b/, "passwords are never written anywhere");
+
+  // Passwords: generated here, masked before any use.
+  const mask = run.indexOf('echo "::add-mask::$owner_password"');
+  assert.ok(mask > 0 && run.indexOf('echo "::add-mask::$app_password"') > 0);
+  assert.ok(mask < run.indexOf("owner_url="), "masked before use");
+  assert.match(run, /owner_password=\$\(openssl rand -hex 32\)/);
+  assert.match(run, /app_password=\$\(openssl rand -hex 32\)/);
+
+  // 1. roles.sql, as the superuser from the maintenance database, passwords by
+  //    environment (\getenv), never on a command line.
+  assert.match(
+    run,
+    /RECEIVEFLOW_OWNER_PASSWORD="\$owner_password" RECEIVEFLOW_APP_PASSWORD="\$app_password" \\\n\s*PGPASSWORD="\$SUPERUSER_PASSWORD" \\\n\s+psql -X -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \\\n\s+-v dbname=receiveflow_test -f deploy\/postgres\/roles\.sql/,
+  );
+  assert.doesNotMatch(run, /-v (owner|app)_password=/);
+  // 2. migrations as receiveflow_owner.
+  assert.match(run, /owner_url="postgresql:\/\/receiveflow_owner:\$\{owner_password\}@localhost:5432\/receiveflow_test"/);
+  assert.match(run, /DATABASE_URL="\$owner_url" node_modules\/\.bin\/prisma migrate deploy/);
+  // 3. grants.sql as receiveflow_owner.
+  assert.match(run, /PGPASSWORD="\$owner_password" \\\n\s+psql -X -h localhost -U receiveflow_owner -d receiveflow_test -v ON_ERROR_STOP=1 \\\n\s+-f deploy\/postgres\/grants\.sql/);
+  // 4. fixtures as receiveflow_owner, the app as receiveflow_app, no fallback.
+  assert.match(run, /app_url="postgresql:\/\/receiveflow_app:\$\{app_password\}@localhost:5432\/receiveflow_test"/);
+  assert.match(
+    run,
+    /env -u DATABASE_URL \\\n\s+TEST_DATABASE_URL="\$owner_url" \\\n\s+TEST_APP_DATABASE_URL="\$app_url" \\\n\s+TEST_REQUIRE_APP_ROLE=1 \\\n\s+yarn test/,
+  );
+  const order = ["roles.sql", "prisma migrate deploy", "grants.sql", "yarn test"].map((text) => run.indexOf(text));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+
+  assert.equal(step.env?.SUPERUSER_PASSWORD, ci.jobs.api.services!.postgres.env.POSTGRES_PASSWORD);
+  assert.equal(ci.jobs.api.env, undefined);
+  assert.equal(ci.env?.DATABASE_URL, undefined, "no DATABASE_URL anywhere around the tests");
+});
+
+test("the test scripts' .env.test exists on CI (empty), and the unit tests run before the database tests", () => {
+  const steps = ci.jobs.api.steps!;
+  const at = (pattern: RegExp) => steps.findIndex((step) => pattern.test(step.run ?? ""));
+  assert.ok(at(/install -m 600 \/dev\/null apps\/api\/\.env\.test/) >= 0);
+  assert.ok(at(/install -m 600 \/dev\/null apps\/api\/\.env\.test/) < at(/test:unit/));
+  assert.ok(at(/test:unit/) < at(/roles\.sql/));
+  assert.ok(at(/prisma generate/) < at(/tsc --noEmit/));
+  assert.doesNotMatch(runOf(ci.jobs.api), /apps\/web/, "the API job installs only the root and apps/api");
+  const api = JSON.parse(read("apps/api/package.json")) as { devDependencies: Record<string, string> };
+  assert.equal(api.devDependencies["js-yaml"], "4.3.2", "the YAML parser the configuration tests use, pinned exactly");
+});
+
+// --- Images -------------------------------------------------------------------------------------------
+
+const IMAGES = [
+  { name: "api", dockerfile: "apps/api/Dockerfile", target: "runtime", "build-args": "" },
+  { name: "migrate", dockerfile: "apps/api/Dockerfile", target: "migrate", "build-args": "" },
+  { name: "web", dockerfile: "apps/web/Dockerfile", target: "runtime", "build-args": "VITE_API_URL=https://receiveflow.dk/api" },
+];
+
+test("CI and publishing build the same three images, the web one for https://receiveflow.dk/api", () => {
+  assert.deepEqual(ci.jobs.images.strategy!.matrix.include, IMAGES);
+  assert.deepEqual(publish.jobs.publish.strategy!.matrix.include, IMAGES);
+  for (const [file, workflow] of Object.entries(workflows)) {
+    for (const step of stepsOf(workflow).filter((step) => step.uses?.startsWith("docker/build-push-action"))) {
+      assert.equal(step.with?.context, ".", file);
+      assert.equal(step.with?.file, "${{ matrix.dockerfile }}", file);
+      assert.equal(step.with?.target, "${{ matrix.target }}", file);
+      assert.equal(step.with?.["build-args"], "${{ matrix.build-args }}", file);
+      assert.equal(step.with?.platforms, "linux/amd64", file);
+    }
+  }
+  assert.equal(ci.jobs.web.steps!.find((step) => step.name === "Production build")!.env?.VITE_API_URL, "https://receiveflow.dk/api");
+  for (const target of ["runtime", "migrate"]) {
+    assert.match(read("apps/api/Dockerfile"), new RegExp(`^FROM .* AS ${target}$`, "m"));
+  }
+  assert.match(read("apps/web/Dockerfile"), /^FROM .* AS runtime$/m);
+  assert.match(read("apps/web/Dockerfile"), /^ARG VITE_API_URL$/m);
+});
+
+test("published images are tagged only with the commit, scanned by digest, and built without the CI cache", () => {
+  const build = publish.jobs.publish.steps!.find((step) => step.id === "build")!;
+  assert.equal(build.with?.push, true);
+  assert.equal(build.with?.tags, "${{ steps.image.outputs.name }}:sha-${{ github.sha }}");
+  assert.equal(build.with?.["cache-from"], undefined);
+  assert.equal(build.with?.["cache-to"], undefined);
+  assert.equal(build.with?.provenance, "mode=max");
+  assert.equal(build.with?.sbom, true);
+  assert.doesNotMatch(read(PUBLISH_FILE), /:latest|:main\b/);
+  const scan = publish.jobs.publish.steps!.find((step) => step.name === "Scan exactly the pushed digest")!;
+  assert.match(scan.run!, /"\$IMAGE@\$DIGEST"/);
+  assert.equal(scan.env?.DIGEST, "${{ steps.build.outputs.digest }}");
+  const attest = publish.jobs.publish.steps!.find((step) => step.uses?.startsWith("actions/attest-build-provenance"))!;
+  assert.equal(attest.with?.["subject-digest"], "${{ steps.build.outputs.digest }}");
+  assert.equal(attest.with?.["push-to-registry"], true);
+  const steps = publish.jobs.publish.steps!.map((step) => step.name ?? step.uses ?? "");
+  assert.ok(steps.indexOf("Scan exactly the pushed digest") < steps.indexOf("Save the digest for the record job"), "only scanned digests are recorded");
+});
+
+test("the recorded lines are exactly the three image variables of .env.production.example, by digest", () => {
+  const ghcrVariables = [...envExample].filter(([, value]) => value.startsWith("ghcr.io/")).map(([key]) => key);
+  assert.deepEqual(ghcrVariables, ["API_IMAGE", "WEB_IMAGE", "MIGRATE_IMAGE"]);
+  for (const key of ghcrVariables) {
+    const name = key.replace(/_IMAGE$/, "").toLowerCase();
+    assert.equal(envExample.get(key), `ghcr.io/<github-owner>/receiveflow-${name}@sha256:<digest>`);
+  }
+
+  const run = publish.jobs.record.steps!.find((step) => step.name === "Write and check the .env.production lines")!.run!;
+  // The loop's order and the generated names follow the example file.
+  const loop = /for name in ([a-z ]+); do/.exec(run)![1].split(" ");
+  assert.deepEqual(loop.map((name) => `${name.toUpperCase()}_IMAGE`), ghcrVariables);
+  assert.match(run, /echo "\$\{name\^\^\}_IMAGE=ghcr\.io\/\$owner\/receiveflow-\$name@\$digest"/);
+  assert.match(run, /\[\[ \$digest =~ \^sha256:\[0-9a-f\]\{64\}\$ \]\]/);
+  assert.match(run, /owner=\$\{GITHUB_REPOSITORY_OWNER,,\}/);
+  assert.match(run, /"\$names" != "API_IMAGE MIGRATE_IMAGE WEB_IMAGE "/);
+});
+
+// --- Pinned versions kept in step ----------------------------------------------------------------------
+
+test("base images are pinned by digest, and CI uses the images' Node.js version", () => {
+  const node = /^ARG NODE_IMAGE=node:(\d+\.\d+\.\d+)-bookworm-slim@sha256:[0-9a-f]{64}$/m;
+  const apiNode = node.exec(read("apps/api/Dockerfile"));
+  const webNode = node.exec(read("apps/web/Dockerfile"));
+  assert.ok(apiNode && webNode);
+  assert.equal(apiNode[0], webNode[0], "both Dockerfiles use the same Node.js image");
+  assert.match(read("apps/web/Dockerfile"), /^ARG NGINX_IMAGE=nginx:\d+\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}$/m);
+  assert.equal(ci.env?.NODE_VERSION, apiNode[1]);
+  for (const step of stepsOf(ci).filter((step) => step.uses?.startsWith("actions/setup-node"))) {
+    assert.equal(step.with?.["node-version"], "${{ env.NODE_VERSION }}");
+  }
+});
+
+test("every job has a timeout", () => {
+  for (const [file, workflow] of Object.entries(workflows)) {
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      if (job.uses) continue; // a reusable workflow's jobs carry their own
+      assert.ok(typeof job["timeout-minutes"] === "number", `${file}: ${name}`);
+    }
+  }
+});
+
+test("Dependabot keeps the pinned actions current", () => {
+  const config = yaml.load(read(".github/dependabot.yml")) as { version: number; updates: { "package-ecosystem": string; directory: string }[] };
+  assert.equal(config.version, 2);
+  assert.deepEqual(config.updates.map((update) => [update["package-ecosystem"], update.directory]), [["github-actions", "/"]]);
+});

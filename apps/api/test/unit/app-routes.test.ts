@@ -167,6 +167,11 @@ test("password reset routes are public and check Origin, Content-Type and input 
   });
   assert.equal(shortPassword.status, 400);
 
+  // MAIL_TRANSPORT=memory above, so reset links can be "emailed".
+  const availability = await request(port, "/auth/password-reset/availability");
+  assert.equal(availability.status, 200);
+  assert.deepEqual(availability.body, { available: true });
+
   const malformedToken = await request(port, "/auth/password-reset/confirm", {
     method: "POST",
     body: { token: "not-a-token", password: "long-enough-password" },

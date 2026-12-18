@@ -17,6 +17,13 @@
 // Both refuse other Origins (403) and non-JSON bodies (415), like login. The
 // raw token appears only in the emailed link: never in a response, the
 // database or a log line written here.
+//
+// GET /auth/password-reset/availability
+//   { available: boolean }: whether reset links can be emailed at all. When
+//   email is unavailable (MAIL_TRANSPORT=disabled), the request endpoint
+//   answers every request with the same 503 and creates no token, so users are
+//   told to contact an administrator instead of waiting for an email that
+//   never comes. Links issued earlier can still be confirmed.
 import type { Request, Response, Router } from "express";
 import type { AuthConfig } from "./config.js";
 import type { Mailer } from "../mail/index.js";
@@ -35,6 +42,8 @@ export const RESET_REQUEST_ACCEPTED =
   "If an active account uses this email address, a password reset link has been sent to it.";
 export const RESET_LINK_INVALID = "This password reset link is invalid or has expired. Please request a new one.";
 export const RESET_COMPLETED = "Your password has been reset. Log in with your new password.";
+export const RESET_BY_EMAIL_UNAVAILABLE =
+  "Password reset by email is not available. Contact your ReceiveFlow administrator to reset your password.";
 
 export type PasswordResetLimiters = {
   requestPerEmail: LoginRateLimiter;
@@ -77,13 +86,16 @@ export function addPasswordResetRoutes(
     mailer: Mailer;
     now: () => number;
     limiters: PasswordResetLimiters;
+    // False when no email can be delivered; see the availability route.
+    emailAvailable: boolean;
     originAllowed: (req: Request) => boolean;
     noStore: (res: Response) => void;
     // Called with the normalized email after a successful reset.
     onPasswordReset: (email: string) => void;
   },
 ) {
-  const { store, config, mailer, now, limiters, originAllowed, noStore, onPasswordReset } = options;
+  const { store, config, mailer, now, limiters, emailAvailable, originAllowed, noStore, onPasswordReset } =
+    options;
   const pending = new Set<Promise<void>>();
 
   // Work that continues after the reply. It never rejects.
@@ -147,9 +159,20 @@ export function addPasswordResetRoutes(
     );
   }
 
+  router.get("/auth/password-reset/availability", (_req, res) => {
+    noStore(res);
+    res.json({ available: emailAvailable });
+  });
+
   router.post("/auth/password-reset/request", (req, res) => {
     if (!acceptRequest(req, res)) {
       return;
+    }
+
+    // The same reply for every email, before any lookup, so it says nothing
+    // about which accounts exist. Nothing is counted or stored.
+    if (!emailAvailable) {
+      return res.status(503).json({ error: RESET_BY_EMAIL_UNAVAILABLE, available: false });
     }
 
     const { email } = (req.body ?? {}) as { email?: unknown };

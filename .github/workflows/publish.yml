@@ -1,0 +1,224 @@
+# ReceiveFlow image publishing: manual only, from main only, after typing
+# "publish". Runs the whole of CI first, then builds and pushes the three
+# images to GHCR tagged with the commit, scans exactly what was pushed, and
+# records the three digests as .env.production lines. Production deploys by
+# digest only (docs/production-deployment.md, "Images by digest").
+#
+# A digest that this workflow didn't record (because a later step failed) must
+# not be deployed. docs/ci-cd.md explains every job.
+
+name: Publish images
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type publish to build and push the three images for the current commit of main
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Refuses any branch but main, and any confirmation but "publish". It fails
+  # (rather than being skipped), so a refused run is visibly red, and nothing
+  # after it runs.
+  # ---------------------------------------------------------------------------
+  guard:
+    name: Only from main, only when confirmed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Check branch and confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Publishing runs only from main (this run: $GITHUB_REF)."
+            exit 1
+          fi
+          if [ "$CONFIRM" != "publish" ]; then
+            echo "::error::Type publish in the confirm field to publish."
+            exit 1
+          fi
+          echo "Publishing commit $GITHUB_SHA of main."
+
+  # ---------------------------------------------------------------------------
+  # All of CI, unchanged, for this commit.
+  # ---------------------------------------------------------------------------
+  ci:
+    name: CI
+    needs: guard
+    # The same repository at the same commit. (zizmor suggests a newer "$/"
+    # form; "./" is the documented one that actionlint also checks.)
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+
+  # ---------------------------------------------------------------------------
+  # Build and push each image, scan the pushed digest, attest its provenance.
+  # Built without the CI cache, so nothing a pull request wrote can reach a
+  # published image.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish ${{ matrix.name }}
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/<owner>/receiveflow-*
+      id-token: write # signing the provenance attestation (public repositories only, below)
+      attestations: write # storing it
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: api
+            dockerfile: apps/api/Dockerfile
+            target: runtime
+            build-args: ""
+          - name: migrate
+            dockerfile: apps/api/Dockerfile
+            target: migrate
+            build-args: ""
+          - name: web
+            dockerfile: apps/web/Dockerfile
+            target: runtime
+            build-args: VITE_API_URL=https://receiveflow.dk/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image name (GHCR needs a lowercase owner)
+        id: image
+        env:
+          NAME: ${{ matrix.name }}
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/receiveflow-$NAME" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR with this job's own token
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.build-args }}
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=receiveflow-${{ matrix.name }}
+      - name: Install Trivy 0.77.0 (SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/trivy"
+          mkdir -p "$tools"
+          cd "$tools"
+          curl -sSfL -o trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Scan exactly the pushed digest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest from the push: '$DIGEST'"; exit 1; }
+          trivy image --platform linux/amd64 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress "$IMAGE@$DIGEST"
+      - name: Provenance attestation (signed; free on public repositories)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Save the digest for the record job
+        env:
+          NAME: ${{ matrix.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > "digest-$NAME.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest-${{ matrix.name }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # The three .env.production lines, checked, in the run summary and as an
+  # artifact. Runs only if every image was pushed and scanned.
+  # ---------------------------------------------------------------------------
+  record:
+    name: Record the digests
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - name: Write and check the .env.production lines
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            echo "# ReceiveFlow images: commit $GITHUB_SHA, $(date -u +%Y-%m-%dT%H:%MZ), run $GITHUB_RUN_ID"
+            # The order of .env.production.example.
+            for name in api web migrate; do
+              digest=$(cat "digest-$name.txt")
+              if ! [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::bad digest for $name: '$digest'"
+                exit 1
+              fi
+              echo "${name^^}_IMAGE=ghcr.io/$owner/receiveflow-$name@$digest"
+            done
+          } > image-digests.env
+          names=$(grep -oE '^[A-Z]+_IMAGE' image-digests.env | sort | tr '\n' ' ')
+          if [ "$names" != "API_IMAGE MIGRATE_IMAGE WEB_IMAGE " ]; then
+            echo "::error::expected exactly API_IMAGE, WEB_IMAGE and MIGRATE_IMAGE, got: $names"
+            exit 1
+          fi
+          {
+            echo "### Images for .env.production"
+            echo
+            echo "Scanned and pushed. Put these three lines in \`.env.production\` (docs/production-deployment.md, \"Images by digest\"):"
+            echo
+            echo '```sh'
+            cat image-digests.env
+            echo '```'
+            if [ "$PRIVATE" = true ]; then
+              echo
+              echo "Provenance: BuildKit provenance and SBOM are attached to each image. The signed GitHub attestation was skipped (private repository)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digests-${{ github.sha }}
+          path: image-digests.env
+          if-no-files-found: error
+          retention-days: 90

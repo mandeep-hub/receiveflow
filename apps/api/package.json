@@ -10,6 +10,7 @@
     "create-admin": "tsx src/scripts/create-admin.ts",
     "manage-users": "tsx src/scripts/manage-users.ts",
     "reset-admin-password": "tsx src/scripts/reset-admin-password.ts",
+    "recover-admin-password": "tsx src/scripts/recover-admin-password.ts",
     "test": "node --env-file=.env.test --import tsx --import ./test/guard.ts --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:unit": "node --env-file=.env.test --import tsx --test --test-concurrency=1 test/guard.test.ts \"test/unit/**/*.test.ts\""
   },
@@ -27,6 +28,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^26.2.0",
+    "js-yaml": "4.3.2",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2"
   },

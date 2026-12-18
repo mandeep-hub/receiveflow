@@ -13,8 +13,11 @@
 # It is a public address, not a secret. No .env file is copied; .dockerignore
 # excludes them.
 
-ARG NODE_IMAGE=node:22-bookworm-slim
-ARG NGINX_IMAGE=nginx:stable-alpine
+# Base images: version tag for readability, digest for what is built (a
+# multi-platform index, checked against Docker Hub on 2026-12-18). Update both
+# deliberately; docs/ci-cd.md, "Updating pinned versions".
+ARG NODE_IMAGE=node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+ARG NGINX_IMAGE=nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
 
 # ---------------------------------------------------------------------------
 # build: install the web project's dependencies (its own Yarn 1 project and

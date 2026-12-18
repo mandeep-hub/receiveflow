@@ -1,0 +1,14 @@
+{
+  "Name": "ReceiveFlow Backup Writer",
+  "IsCustom": true,
+  "Description": "Creates new blobs only. Can't read, list, overwrite or delete blobs, or change containers. For the ReceiveFlow VM's managed identity, assigned on the backup container.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/<subscription-id>/resourceGroups/<resource-group>"
+  ]
+}
