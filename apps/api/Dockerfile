@@ -17,9 +17,22 @@
 ARG NODE_IMAGE=node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 
 # ---------------------------------------------------------------------------
+# os: the pinned Node.js image with Debian's current security updates. The
+# digest fixes the starting point; the upgrade adds fixes Debian has published
+# since that image was built (bookworm-security), so the runtime and migrate
+# images don't carry already-fixed OS vulnerabilities. Every other stage starts
+# here. Configuration files are kept as shipped (confold).
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS os
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
 # base: Node.js 22 (with Yarn 1.22) and the repository layout under /app.
 # ---------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS base
+FROM os AS base
 WORKDIR /app
 # No Prisma update checks or telemetry calls from the CLI during builds/migrations.
 ENV CHECKPOINT_DISABLE=1
@@ -80,6 +93,10 @@ RUN cd apps/api && yarn build
 # when started explicitly, e.g. as a separate Compose service.
 # ---------------------------------------------------------------------------
 FROM root-deps AS migrate
+# npm and npx are not used at run time (the image runs node directly, and the
+# builds use Yarn), and npm's bundled packages carry vulnerabilities, so they
+# are removed from this final image. Yarn and Corepack stay.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY prisma.config.ts ./
 COPY prisma ./prisma
 USER node
@@ -89,7 +106,11 @@ CMD ["node_modules/.bin/prisma", "migrate", "deploy"]
 # runtime (default target): compiled API + production dependencies only.
 # No Prisma CLI, no TypeScript, no tsx, no source files, no .env.
 # ---------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS runtime
+FROM os AS runtime
+# npm and npx are not used at run time (the image runs node directly, and the
+# builds use Yarn), and npm's bundled packages carry vulnerabilities, so they
+# are removed from this final image. Yarn and Corepack stay.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 WORKDIR /app/apps/api
 # Internal port; override with PORT if ever needed. NODE_ENV is deliberately
 # not set here: "production" requires an https FRONTEND_ORIGIN, so it is chosen

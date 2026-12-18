@@ -49,6 +49,14 @@ RUN yarn build
 # ---------------------------------------------------------------------------
 FROM ${NGINX_IMAGE} AS runtime
 
+# Alpine's current security updates for the image's packages (such as BusyBox),
+# published since the pinned image was built. Nginx and its modules come from
+# nginx.org with exact versions in /etc/apk/world, so the upgrade leaves them
+# alone; the build stops if the Nginx version changes all the same.
+RUN nginx_before="$(nginx -v 2>&1)" \
+ && apk upgrade --no-cache \
+ && [ "$(nginx -v 2>&1)" = "$nginx_before" ]
+
 # Replace the image's default site with ReceiveFlow's.
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/apps/web/dist /usr/share/nginx/html
