@@ -197,7 +197,7 @@ test("database and schema: CONNECT and USAGE only", { skip }, async () => {
 
 test("default privileges: new tables get nothing, new sequences USAGE for receiveflow_app", { skip }, async () => {
   const defaults = await ownerQuery<{ kind: string; schema: string | null; grantee: string; right: string }>(
-    `SELECT d.defaclobjtype AS kind, n.nspname AS schema,
+    `SELECT d.defaclobjtype::text AS kind, n.nspname AS schema,
             CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END AS grantee,
             acl.privilege_type AS right
      FROM pg_default_acl d

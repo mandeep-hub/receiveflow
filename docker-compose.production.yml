@@ -82,12 +82,12 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
-    pids_limit: 200
     deploy:
       resources:
         limits:
           cpus: "0.50"
           memory: 256M
+          pids: 200
     depends_on:
       web:
         condition: service_healthy
@@ -116,12 +116,12 @@ services:
       - SETGID
       - SETUID
       - NET_BIND_SERVICE
-    pids_limit: 100
     deploy:
       resources:
         limits:
           cpus: "0.50"
           memory: 128M
+          pids: 100
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
       interval: 30s
@@ -163,12 +163,12 @@ services:
       - /tmp
     cap_drop:
       - ALL
-    pids_limit: 200
     deploy:
       resources:
         limits:
           cpus: "1.00"
           memory: 512M
+          pids: 200
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 30s
@@ -208,12 +208,12 @@ services:
     networks:
       - data
     shm_size: 128m
-    pids_limit: 300
     deploy:
       resources:
         limits:
           cpus: "1.50"
           memory: 1024M
+          pids: 300
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d receiveflow"]
       interval: 5s

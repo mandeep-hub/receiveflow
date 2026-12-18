@@ -41,7 +41,8 @@ type Service = {
   privileged?: boolean;
   network_mode?: string;
   pid?: string;
-  deploy?: { resources?: { limits?: { cpus?: string; memory?: string } } };
+  pids_limit?: number;
+  deploy?: { resources?: { limits?: { cpus?: string; memory?: string; pids?: number } } };
 };
 
 type Compose = {
@@ -238,6 +239,19 @@ test("memory limits fit a 4 GiB VM, during a migration too (docs: Resource limit
   for (const [name, mib] of [["db", 1024], ["api", 512], ["caddy", 256], ["web", 128], ["migrate", 512]] as const) {
     assert.match(doc, new RegExp(`^\\| ${name} \\|[^|]*\\| ${mib} MiB \\|`, "m"), `the doc's budget lists ${name} at ${mib} MiB`);
   }
+});
+
+// Compose refuses pids_limit beside a deploy.resources.limits block whose pids
+// differs (unset counts as 0), so the process limit lives with CPU and memory.
+test("process limits are set in deploy.resources.limits.pids, never pids_limit", () => {
+  for (const [name, service] of Object.entries(services)) {
+    assert.equal(service.pids_limit, undefined, name);
+  }
+
+  assert.deepEqual(
+    Object.fromEntries(LONG_RUNNING.map((name) => [name, services[name].deploy?.resources?.limits?.pids])),
+    { caddy: 200, web: 100, api: 200, db: 300 },
+  );
 });
 
 test("the API's V8 heap is capped below its container limit", () => {
