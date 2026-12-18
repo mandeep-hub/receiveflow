@@ -67,9 +67,14 @@ RUN cd apps/api \
 # ---------------------------------------------------------------------------
 FROM base AS api-prod-deps
 COPY apps/api/package.json apps/api/yarn.lock apps/api/
+# Yarn 1 still installs the devDependency typescript here, because it satisfies
+# @prisma/client's optional peer dependency; with it comes TypeScript 7's native
+# compiler, a Go binary. The runtime runs compiled JavaScript and never needs
+# either, so both are removed. The build stage compiles with api-deps instead.
 RUN cd apps/api \
  && yarn install --frozen-lockfile --production --non-interactive --network-timeout 600000 \
- && yarn cache clean
+ && yarn cache clean \
+ && rm -rf node_modules/typescript node_modules/@typescript
 
 # ---------------------------------------------------------------------------
 # build: generate the Prisma Client, then compile the API with tsc.
