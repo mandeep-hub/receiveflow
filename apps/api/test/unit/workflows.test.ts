@@ -8,7 +8,7 @@
 // productionConfig.test.ts). It reads YAML 1.2, so the key "on" stays a string.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { REPOSITORY_ROOT } from "../permissionManifest.ts";
@@ -342,6 +342,129 @@ test("the built migrate image runs its own prisma migrate deploy against a throw
   assert.doesNotMatch(commands, /receiveflow-migrate:ci [^\n]*(prisma|migrate|sh)/, "the image's own command, not an override");
 });
 
+// --- Vulnerability scans: strict for api and web, a time-limited policy for migrate -----------------
+
+const STRICT_SCANS = {
+  [CI_FILE]: {
+    name: "Vulnerability scan (fails on HIGH or CRITICAL with a fix available)",
+    run: 'trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \\\n  --exit-code 1 --no-progress "receiveflow-$NAME:ci"\n',
+    target: '"receiveflow-$NAME:ci"',
+  },
+  [PUBLISH_FILE]: {
+    name: "Scan exactly the pushed digest",
+    run:
+      "set -euo pipefail\n" +
+      "[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo \"::error::no digest from the push: '$DIGEST'\"; exit 1; }\n" +
+      'trivy image --platform linux/amd64 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \\\n  --exit-code 1 --no-progress "$IMAGE@$DIGEST"\n',
+    target: '"$IMAGE@$DIGEST"',
+  },
+};
+const scanJob = (file: string) => (file === CI_FILE ? ci.jobs.images : publish.jobs.publish);
+// Steps that run after the JSON report was written, even if the table or policy step failed.
+const AFTER_MIGRATE_SCAN = "always() && matrix.name == 'migrate' && steps.migrate-scan.outcome == 'success'";
+const MIGRATE_ONLY = ["matrix.name == 'migrate'", AFTER_MIGRATE_SCAN];
+const appliesTo = (step: Step, name: string) =>
+  step.if === undefined || (step.if === "matrix.name != 'migrate'" ? name !== "migrate" : MIGRATE_ONLY.includes(step.if) ? name === "migrate" : (() => { throw new Error(`unexpected if: ${step.if}`); })());
+
+test("the api and web images are scanned exactly as before: strict, --exit-code 1, no exceptions", () => {
+  for (const [file, strict] of Object.entries(STRICT_SCANS)) {
+    const job = scanJob(file);
+    const step = job.steps!.find((s) => s.name === strict.name)!;
+    assert.equal(step.if, "matrix.name != 'migrate'", file);
+    assert.equal(step.run, strict.run, `${file}: the command is unchanged`);
+    assert.deepEqual(job.strategy!.matrix.include.map((image) => image.name), ["api", "migrate", "web"], file);
+    // Every image is scanned by exactly one trivy image step; api and web by the strict one.
+    const scans = job.steps!.filter((s) => /trivy image /.test(s.run ?? ""));
+    for (const image of ["api", "migrate", "web"]) {
+      const applying = scans.filter((s) => appliesTo(s, image));
+      assert.equal(applying.length, 1, `${file}: ${image}`);
+      if (image !== "migrate") assert.equal(applying[0], step, `${file}: ${image}`);
+    }
+    // Only the migrate steps read the exceptions or let Trivy itself pass.
+    for (const s of job.steps!.filter((s) => /--exit-code 0|trivy-exception-policy|migrate-exceptions|trivy-migrate/.test(`${s.run ?? ""} ${JSON.stringify(s.with ?? {})}`))) {
+      assert.ok(MIGRATE_ONLY.includes(String(s.if)), `${file}: ${s.name}`);
+    }
+  }
+});
+
+test("the migrate image: same scan as JSON, printed in full, judged by the exception policy, report always kept", () => {
+  for (const [file, retention] of [[CI_FILE, 30], [PUBLISH_FILE, 90]] as const) {
+    const steps = scanJob(file).steps!;
+    const scan = steps.find((s) => s.id === "migrate-scan")!;
+    const table = steps.find((s) => /trivy convert/.test(s.run ?? ""))!;
+    const policy = steps.find((s) => /trivy-exception-policy/.test(s.run ?? ""))!;
+    const upload = steps.find((s) => s.uses?.startsWith("actions/upload-artifact") && s.with?.path === "trivy-migrate.json")!;
+    const node = steps.find((s) => s.uses?.startsWith("actions/setup-node"))!;
+    for (const s of [scan, table, node]) assert.equal(s.if, "matrix.name == 'migrate'", `${file}: ${s.name ?? s.uses}`);
+
+    // JSON generation alone: same flags as the strict scan, and a missing or empty report fails the step.
+    const target = STRICT_SCANS[file].target.replace(/[$"]/g, (c) => `\\${c}`);
+    assert.match(scan.run!, /^set -euo pipefail$/m);
+    assert.match(scan.run!, new RegExp(`trivy image (--platform linux/amd64 )?--scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \\\\\\n\\s+--exit-code 0 --no-progress --format json --output trivy-migrate\\.json ${target.replace(/"/g, '"?').replace(/\\\$NAME/, "migrate")}$`, "m"), file);
+    assert.match(scan.run!, /^test -s trivy-migrate\.json \|\| \{ echo "::error::Trivy wrote no JSON report"; exit 1; \}$/m, `${file}: missing JSON fails`);
+    assert.doesNotMatch(scan.run!, /trivy convert/, `${file}: the table is a separate step`);
+    assert.equal(table.run, "trivy convert --format table trivy-migrate.json", `${file}: the full table is printed`);
+
+    // The policy and the upload run whenever the JSON exists, even if the table or policy step failed.
+    assert.equal(policy.if, AFTER_MIGRATE_SCAN, file);
+    assert.equal(upload.if, AFTER_MIGRATE_SCAN, file);
+    assert.match(policy.run!, /^set -euo pipefail$/m);
+    assert.match(policy.run!, /node \.github\/scripts\/trivy-exception-policy\.mjs --policy \.github\/trivy\/migrate-exceptions\.json \\\n\s+--report trivy-migrate\.json --today "\$\(date -u \+%F\)" \\\n\s+--image /);
+    assert.equal(node.with?.["node-version"], "${{ env.NODE_VERSION }}");
+    assert.equal(node.with?.["package-manager-cache"], false, `${file}: no cache in the scan job`);
+    assert.equal(upload.with?.["if-no-files-found"], "error");
+    assert.equal(upload.with?.["retention-days"], retention, file);
+
+    const at = (s: Step) => steps.indexOf(s);
+    assert.ok(at(node) < at(scan) && at(scan) < at(table) && at(table) < at(policy) && at(policy) < at(upload), `${file}: in order`);
+  }
+
+  // CI: the report must carry the Docker image ID of receiveflow-migrate:ci, read just before the scan.
+  const ciSteps = ci.jobs.images.steps!;
+  const ciScan = ciSteps.find((s) => s.id === "migrate-scan")!;
+  const ciPolicy = ciSteps.find((s) => /trivy-exception-policy/.test(s.run ?? ""))!;
+  assert.match(ciScan.run!, /^image_id=\$\(docker image inspect -f '\{\{\.Id\}\}' receiveflow-migrate:ci\)$/m);
+  assert.ok(ciScan.run!.indexOf("image_id=") < ciScan.run!.indexOf("trivy image"), "image ID read before the scan");
+  assert.match(ciScan.run!, /^echo "image-id=\$image_id" >> "\$GITHUB_OUTPUT"$/m);
+  assert.equal(ciPolicy.env?.IMAGE_ID, "${{ steps.migrate-scan.outputs.image-id }}");
+  assert.match(ciPolicy.run!, /--image receiveflow-migrate:ci --image-id "\$IMAGE_ID"$/m);
+
+  // Publishing scans exactly the pushed digest, checks that digest in the report, and records it only after the policy passed.
+  const steps = publish.jobs.publish.steps!;
+  const scan = steps.find((s) => s.id === "migrate-scan")!;
+  const policy = steps.find((s) => /trivy-exception-policy/.test(s.run ?? ""))!;
+  for (const s of [scan, policy]) {
+    assert.equal(s.env?.IMAGE, "${{ steps.image.outputs.name }}", String(s.name));
+    assert.equal(s.env?.DIGEST, "${{ steps.build.outputs.digest }}", String(s.name));
+  }
+  assert.match(scan.run!, /\[\[ \$DIGEST =~ \^sha256:\[0-9a-f\]\{64\}\$ \]\] \|\| \{/);
+  assert.match(scan.run!, /--output trivy-migrate\.json "\$IMAGE@\$DIGEST"$/m);
+  assert.match(policy.run!, /--image "\$IMAGE@\$DIGEST" --repo-digest "\$IMAGE@\$DIGEST"$/m);
+  const policyAt = steps.indexOf(policy);
+  const saveAt = steps.findIndex((s) => s.name === "Save the digest for the record job");
+  assert.ok(policyAt < saveAt, "only a digest that passed the policy is recorded");
+  assert.equal(steps[saveAt].if, undefined, "saving the digest runs only if every earlier step succeeded");
+  assert.equal(new Set([ci, publish].map((w) => stepsOf(w).find((s) => s.with?.path === "trivy-migrate.json")!.with!.name)).size, 2, "distinct artifact names");
+});
+
+test("no blanket vulnerability suppression anywhere: no ignore files, VEX or skip flags", () => {
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(path.join(REPOSITORY_ROOT, dir), { withFileTypes: true })) {
+      if (["node_modules", ".git", "dist", "generated"].includes(entry.name)) continue;
+      const relative = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(relative);
+      else files.push(relative);
+    }
+  };
+  walk(".");
+  assert.deepEqual(files.filter((file) => /(^|\/)\.trivyignore|trivy\.ya?ml$|\.vex\.json$|openvex/i.test(file)), []);
+  for (const file of [CI_FILE, PUBLISH_FILE]) {
+    assert.doesNotMatch(read(file), /--ignorefile|--ignore-policy|--skip-(dirs|files|db-update)|--vex|--pkg-types|--severity (?!HIGH,CRITICAL )/, file);
+    assert.equal(read(file).match(/trivy image /g)?.length, 2, `${file}: two scan commands`);
+  }
+});
+
 // --- Pinned versions kept in step ----------------------------------------------------------------------
 
 test("base images are pinned by digest, and CI uses the images' Node.js version", () => {
@@ -352,7 +475,8 @@ test("base images are pinned by digest, and CI uses the images' Node.js version"
   assert.equal(apiNode[0], webNode[0], "both Dockerfiles use the same Node.js image");
   assert.match(read("apps/web/Dockerfile"), /^ARG NGINX_IMAGE=nginx:\d+\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}$/m);
   assert.equal(ci.env?.NODE_VERSION, apiNode[1]);
-  for (const step of stepsOf(ci).filter((step) => step.uses?.startsWith("actions/setup-node"))) {
+  assert.equal(publish.env?.NODE_VERSION, apiNode[1], "publish.yml runs the exception policy on the same Node.js");
+  for (const step of [...stepsOf(ci), ...stepsOf(publish)].filter((step) => step.uses?.startsWith("actions/setup-node"))) {
     assert.equal(step.with?.["node-version"], "${{ env.NODE_VERSION }}");
   }
 });

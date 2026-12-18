@@ -81,7 +81,15 @@ For each image, the job:
    bundle contains `https://receiveflow.dk/api` and that Nginx forwards
    `/api/`;
 3. scans it with Trivy, which fails on any HIGH or CRITICAL vulnerability
-   with a fix available.
+   with a fix available. The API and web images are scanned strictly, with no
+   exceptions. The migration image is scanned with the same flags into a JSON
+   report, printed in full and kept as the `trivy-migrate-report` artifact
+   (30 days) even if a later step fails; `.github/scripts/trivy-exception-policy.mjs`
+   then checks that the report is of this image (its Docker image ID) and
+   fails on every finding except two time-limited exceptions (CVE-2026-40345
+   in deepmerge-ts 7.1.5, CVE-2026-121707 in effect 3.20.0, valid through
+   2027-01-17), listed in `.github/trivy/migrate-exceptions.json`. See
+   [the security risk assessment](security-risk-assessment.md).
 
 It starts only after the three other jobs pass.
 
@@ -97,7 +105,10 @@ It starts only after the three other jobs pass.
    2. pushes `ghcr.io/<owner>/receiveflow-<name>:sha-<commit>`. There is no
       `latest` and no branch tag; tags can move, digests can't;
    3. attaches BuildKit provenance (`mode=max`) and an SBOM;
-   4. scans **the pushed digest** with Trivy;
+   4. scans **the pushed digest** with Trivy, with the same rules as CI: the
+      API and web images strictly, the migration image through the exception
+      policy, which also checks that the report is of the pushed digest; its
+      report is kept as `trivy-migrate-report-pushed` (90 days);
    5. adds a signed GitHub provenance attestation (public repositories; see
       "Limits");
    6. saves the digest for the next job.

@@ -377,8 +377,52 @@ jobs:
           tar -xzf trivy.tar.gz trivy
           echo "$tools" >> "$GITHUB_PATH"
       - name: Vulnerability scan (fails on HIGH or CRITICAL with a fix available)
+        # The API and web images: strict, no exceptions.
+        if: matrix.name != 'migrate'
         env:
           NAME: ${{ matrix.name }}
         run: |
           trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             --exit-code 1 --no-progress "receiveflow-$NAME:ci"
+      # The migrate image: the same scan, written as JSON and printed in full,
+      # then judged by the time-limited exception policy, which fails on any
+      # finding but the two accepted ones and after the expiry date
+      # (docs/security-risk-assessment.md).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.name == 'migrate'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          # The policy script needs no packages: no cache to read or poison.
+          package-manager-cache: false
+      - name: Vulnerability scan of the migrate image (JSON report)
+        id: migrate-scan
+        if: matrix.name == 'migrate'
+        run: |
+          set -euo pipefail
+          # The image ID the policy must find in the report (Trivy's
+          # Metadata.ImageID is this daemon ID for a local image).
+          image_id=$(docker image inspect -f '{{.Id}}' receiveflow-migrate:ci)
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 0 --no-progress --format json --output trivy-migrate.json receiveflow-migrate:ci
+          test -s trivy-migrate.json || { echo "::error::Trivy wrote no JSON report"; exit 1; }
+          echo "image-id=$image_id" >> "$GITHUB_OUTPUT"
+      - name: Migrate image vulnerability report (full table)
+        if: matrix.name == 'migrate'
+        run: trivy convert --format table trivy-migrate.json
+      - name: Migrate image vulnerability policy (only the time-limited exceptions; fails on anything else)
+        if: always() && matrix.name == 'migrate' && steps.migrate-scan.outcome == 'success'
+        env:
+          IMAGE_ID: ${{ steps.migrate-scan.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/trivy-exception-policy.mjs --policy .github/trivy/migrate-exceptions.json \
+            --report trivy-migrate.json --today "$(date -u +%F)" \
+            --image receiveflow-migrate:ci --image-id "$IMAGE_ID"
+      - name: Keep the migrate image's Trivy report (also when the table or policy step fails)
+        if: always() && matrix.name == 'migrate' && steps.migrate-scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-migrate-report
+          path: trivy-migrate.json
+          if-no-files-found: error
+          retention-days: 30

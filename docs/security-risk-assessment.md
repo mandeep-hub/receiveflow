@@ -2,12 +2,15 @@
 
 Two HIGH findings remain in the `receiveflow-migrate` image (the `migrate`
 stage of `apps/api/Dockerfile`, Prisma CLI 7.9.1). Both come from exact
-dependency pins in Prisma 7.9.1. They are **not suppressed**: Trivy still
-reports them and CI's scan of this image still fails.
+dependency pins in Prisma 7.9.1. They are covered by a formal, time-limited
+exception that applies to the migration image only. They are **not hidden**:
+Trivy still reports them, and every CI and publish run shows them as
+temporarily accepted risks.
 
 - **Assessed:** 2026-12-18
-- **Status:** temporarily accepted (see [Decision](#decision))
-- **Next review:** 2027-01-17 at the latest (30 days)
+- **Status:** formal exception approved (see [Decision](#decision))
+- **Exception valid until:** 2027-01-17 inclusive (UTC); scans fail from
+  2027-01-18
 
 Labels used below:
 
@@ -28,20 +31,50 @@ Labels used below:
 
 ## Decision
 
-**Temporary risk acceptance**, decided 2026-12-18 by the project owner, for
-30 days.
+**Formal, time-limited exception**, approved 2026-12-18 by the project owner.
 
-- Both findings are accepted as low (deepmerge-ts) and very low (effect)
-  residual risk, for the reasons below.
-- **They are not suppressed.** No `.trivyignore`, VEX statement, severity change
-  or extra `--ignore-*` flag is added. CI's Trivy scan of the migration image
-  keeps failing until the findings are fixed.
+| Vulnerability | Package | Installed version | Severity |
+|---|---|---|---|
+| CVE-2026-40345 | deepmerge-ts | 7.1.5 | HIGH |
+| CVE-2026-121707 | effect | 3.20.0 | HIGH |
+
+- **Reason:** the residual risk is low (deepmerge-ts) and very low (effect),
+  for the reasons below, and neither can be fixed while Prisma stays at 7.9.1
+  without dependency overrides.
+- **Scope:** the migration image only, in CI (`ci.yml`) and in publishing
+  (`publish.yml`, which scans the exact pushed digest). The API and web images
+  are scanned exactly as before, with `--exit-code 1` and no exceptions.
+- **Expiry:** valid through **2027-01-17** inclusive (UTC). From 2027-01-18
+  neither finding is accepted and the migration image scan fails. Renewing it
+  means a reviewed change to the policy file, its tests and this document; the
+  policy refuses an exception lasting more than 30 days after its approval.
+- **Recorded in:** `.github/trivy/migrate-exceptions.json` (the four fields
+  above and the dates), applied by `.github/scripts/trivy-exception-policy.mjs`.
+- **Not suppressed:** no `.trivyignore`, VEX statement, severity change or
+  `--ignore-*` flag. Trivy runs with the same flags as for the other images;
+  the policy judges its JSON report. The full report is printed in the job log
+  and kept as an artifact (`trivy-migrate-report`, 30 days, in CI;
+  `trivy-migrate-report-pushed`, 90 days, in publishing). Each accepted
+  finding is shown as a warning: "Temporarily accepted risk until 2027-01-17".
+- **Image identity:** the policy only accepts a report of exactly the
+  expected image. In CI, Trivy's `Metadata.ImageID` must equal the Docker
+  image ID of `receiveflow-migrate:ci`; in publishing, `Metadata.RepoDigests`
+  must be exactly the pushed `<image>@sha256:<digest>`. A missing or different
+  digest fails.
+- **Fails closed:** the migration image scan fails on any other HIGH or
+  CRITICAL finding (also in `deepmerge-ts` or `effect`); on a different
+  installed version, vulnerability ID or severity; when an accepted finding
+  disappears or appears more than once; on an unreadable report or one of
+  another image or digest; and after the expiry date. If Trivy writes no JSON
+  report, the scan step fails; once it has, the report is uploaded even if
+  printing the table or the policy fails.
 - No dependency overrides or resolutions are added, and Prisma stays at 7.9.1.
-- The acceptance expires on **2027-01-17**. Before then it must be reviewed
-  against [When to revisit](#when-to-revisit) and either renewed, with a new
-  date in this document, or replaced by a fix.
-- Accepting the risk does not unblock publishing (see
-  [Operational consequence](#operational-consequence)).
+
+**Removal conditions.** Remove both exceptions (the policy file entries, the
+policy steps and this section) as soon as a Prisma release fixes them, or
+earlier if the policy reports an exception as unmatched. Before 2027-01-17,
+review this assessment against [When to revisit](#when-to-revisit) and either
+renew it with new dates or replace it with a fix.
 
 ## Deployment context
 
@@ -169,20 +202,16 @@ would not clear Finding 2 today.
 
 ## Operational consequence
 
-**[Verified]** Since the findings are not suppressed, the `Image migrate` CI job
-keeps failing. `publish.yml` runs `ci.yml` as its first stage, so **image
-publishing is blocked** until one of these happens:
-
-- the findings are fixed upstream and picked up;
-- Prisma is upgraded;
-- a formal, time-limited exception is adopted in the scan policy.
-
-That decision is separate from this risk acceptance.
+With the exception in place, the `Image migrate` CI job and publishing pass as
+long as the report holds exactly the two accepted findings. From 2027-01-18,
+or on any other finding, they fail again: `publish.yml` runs `ci.yml` as its
+first stage, so **image publishing is blocked** until the exception is renewed
+or the findings are fixed.
 
 ## When to revisit
 
-Review this assessment before the acceptance expires on 2027-01-17, or earlier
-if any of these happens:
+Review this assessment before the exception expires (it is valid through
+2027-01-17), or earlier if any of these happens:
 
 - A Prisma release pins `effect` 3.22.1 or later, or `deepmerge-ts` 8.0.0 or
   later. Watch Dependabot and npm.
