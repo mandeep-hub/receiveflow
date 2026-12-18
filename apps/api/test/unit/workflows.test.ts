@@ -293,6 +293,55 @@ test("the recorded lines are exactly the three image variables of .env.productio
   assert.match(run, /"\$names" != "API_IMAGE MIGRATE_IMAGE WEB_IMAGE "/);
 });
 
+test("the built migrate image runs its own prisma migrate deploy against a throwaway PostgreSQL, before the scan", () => {
+  const steps = ci.jobs.images.steps!;
+  const at = (name: RegExp) => steps.findIndex((step) => name.test(step.name ?? ""));
+  const contents = steps[at(/^Migrate image contents/)];
+  const deploy = steps[at(/^Migrate image runs prisma migrate deploy/)];
+  const commands = (deploy.run ?? "").split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
+
+  for (const step of [contents, deploy]) {
+    assert.equal(step.if, "matrix.name == 'migrate'", String(step.name));
+    assert.match(step.run ?? "", /^set -euo pipefail$/m, String(step.name));
+    assert.ok(steps.indexOf(step) < at(/^Vulnerability scan/), `${step.name} runs before the scan`);
+  }
+
+  // No mysql2 in the final image, and still Prisma 7.9.1; neither check has network access.
+  assert.match(contents.run!, /docker run --rm --network none --entrypoint sh receiveflow-migrate:ci -c \\\n\s*'test ! -e \/app\/node_modules\/mysql2'/);
+  assert.match(contents.run!, /grep -Eq '\^prisma \+: 7\\\.9\\\.1\$'/);
+  assert.equal(JSON.parse(read("package.json")).devDependencies.prisma, "7.9.1");
+
+  // The production PostgreSQL image, on an internal network, nothing published, removed afterwards.
+  assert.equal(deploy.env?.POSTGRES_IMAGE, envExample.get("POSTGRES_IMAGE"));
+  assert.match(commands, /docker network create --internal "\$net"/);
+  assert.match(commands, /docker run -d --name "\$db" --network "\$net" \\\n\s*-e POSTGRES_USER=postgres -e POSTGRES_PASSWORD -e POSTGRES_DB=receiveflow/);
+  assert.doesNotMatch(commands, /(\s-p\s|--publish|--network host|--privileged)/);
+  assert.match(commands, /^trap cleanup EXIT$/m);
+  assert.match(commands, /docker rm -f "\$db"/);
+  assert.match(commands, /docker network rm "\$net"/);
+
+  // Fresh, masked passwords, given only as environment variables.
+  for (const name of ["superuser_password", "owner_password", "app_password"]) {
+    assert.match(commands, new RegExp(`^${name}=\\$\\(openssl rand -hex 32\\)$`, "m"));
+    const masked = commands.indexOf(`echo "::add-mask::$${name}"`);
+    assert.ok(masked >= 0 && masked < commands.indexOf("docker network create"), `${name} masked before first use`);
+  }
+  assert.doesNotMatch(commands, /-e [A-Z_]*PASSWORD=/, "no password value on a docker command line");
+  assert.doesNotMatch(commands, /GITHUB_ENV|GITHUB_OUTPUT|tee /);
+
+  // roles.sql as postgres, then the image's unchanged command as receiveflow_owner, then every migration applied.
+  const order = [
+    /psql -X -h 127\.0\.0\.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -v dbname=receiveflow -f - \\\n\s*< deploy\/postgres\/roles\.sql/,
+    /DATABASE_URL="postgresql:\/\/receiveflow_owner:\$owner_password@\$db:5432\/receiveflow" \\\n\s*docker run --rm --network "\$net" -e DATABASE_URL receiveflow-migrate:ci$/m,
+    /FROM _prisma_migrations/,
+    /\[ "\$applied" != "\$expected" \] \|\| \[ "\$unfinished" != 0 \]/,
+  ];
+  const positions = order.map((pattern) => commands.search(pattern));
+  assert.ok(positions.every((position) => position >= 0), `all present: ${positions}`);
+  assert.deepEqual([...positions].sort((a, b) => a - b), positions, "in this order");
+  assert.doesNotMatch(commands, /receiveflow-migrate:ci [^\n]*(prisma|migrate|sh)/, "the image's own command, not an override");
+});
+
 // --- Pinned versions kept in step ----------------------------------------------------------------------
 
 test("base images are pinned by digest, and CI uses the images' Node.js version", () => {

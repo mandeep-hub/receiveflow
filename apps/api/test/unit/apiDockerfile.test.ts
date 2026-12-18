@@ -74,6 +74,21 @@ test("api-prod-deps removes typescript and @typescript in the same step as the p
   );
 });
 
+test("root-deps removes mysql2 in the same step as the root install, so the migrate image never contains it", () => {
+  const install = runs("root-deps").filter((args) => args.includes("yarn install"));
+
+  assert.equal(install.length, 1, "a single install step in root-deps");
+  assert.match(install[0], /yarn install --frozen-lockfile --non-interactive /);
+  assert.match(install[0], /rm -rf node_modules\/mysql2$/);
+  assert.ok(install[0].indexOf("yarn cache clean") < install[0].indexOf("rm -rf node_modules/mysql2"));
+  assert.equal(stage("migrate").from, "root-deps");
+  assert.deepEqual(
+    stages.filter((s) => runs(s.name).some((args) => args.includes("mysql2"))).map((s) => s.name),
+    ["root-deps"],
+    "only root-deps touches mysql2",
+  );
+});
+
 test("the runtime image takes its node_modules from api-prod-deps, so without TypeScript", () => {
   const copies = stage("runtime").instructions.filter((i) => i.op === "COPY").map((i) => i.args);
 

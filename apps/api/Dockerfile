@@ -48,8 +48,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends openssl \
  && rm -rf /var/lib/apt/lists/*
 COPY package.json yarn.lock ./
+# mysql2 comes with the Prisma CLI (an exact dependency of prisma 7.9.1), but
+# only Prisma Studio loads it, and only for MySQL databases. ReceiveFlow uses
+# PostgreSQL, so it is removed in the same step: no layer of the build or
+# migrate images contains it. CI runs the migrate image's real
+# `prisma migrate deploy` against a throwaway PostgreSQL to prove it.
 RUN yarn install --frozen-lockfile --non-interactive --network-timeout 600000 \
- && yarn cache clean
+ && yarn cache clean \
+ && rm -rf node_modules/mysql2
 
 # ---------------------------------------------------------------------------
 # api-deps: every API dependency, including TypeScript, to compile the API.

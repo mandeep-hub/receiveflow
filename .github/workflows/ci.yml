@@ -283,6 +283,83 @@ jobs:
             echo "::error::receiveflow-$NAME runs '$actual', expected '$expected'"
             exit 1
           fi
+      - name: Migrate image contents (no mysql2; Prisma 7.9.1)
+        if: matrix.name == 'migrate'
+        run: |
+          set -euo pipefail
+          # No network: these only read the image. The placeholder URL is
+          # never connected to; prisma.config.ts just requires one to be set.
+          docker run --rm --network none --entrypoint sh receiveflow-migrate:ci -c \
+            'test ! -e /app/node_modules/mysql2' \
+            || { echo "::error::/app/node_modules/mysql2 exists in the migrate image"; exit 1; }
+          version=$(docker run --rm --network none \
+            -e DATABASE_URL=postgresql://placeholder:placeholder@placeholder:5432/placeholder \
+            --entrypoint node_modules/.bin/prisma receiveflow-migrate:ci --version)
+          echo "$version"
+          grep -Eq '^prisma +: 7\.9\.1$' <<<"$version" \
+            || { echo "::error::the migrate image does not contain Prisma 7.9.1"; exit 1; }
+      - name: Migrate image runs prisma migrate deploy against a throwaway PostgreSQL 16
+        if: matrix.name == 'migrate'
+        env:
+          # Same image as production (.env.production.example, POSTGRES_IMAGE).
+          POSTGRES_IMAGE: postgres:16.16-trixie@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        run: |
+          set -euo pipefail
+          # A database that exists only for this step, on this single-use
+          # runner: an internal Docker network (no route out, nothing
+          # published on the runner), removed again when the step ends.
+          net="receiveflow-migrate-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          db="$net-db"
+          cleanup() {
+            docker rm -f "$db" >/dev/null 2>&1 || true
+            docker network rm "$net" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # Fresh passwords, masked before first use, passed only through
+          # environment variables (never on a command line or to a file).
+          superuser_password=$(openssl rand -hex 32)
+          owner_password=$(openssl rand -hex 32)
+          app_password=$(openssl rand -hex 32)
+          echo "::add-mask::$superuser_password"
+          echo "::add-mask::$owner_password"
+          echo "::add-mask::$app_password"
+
+          docker network create --internal "$net" >/dev/null
+          POSTGRES_PASSWORD="$superuser_password" docker run -d --name "$db" --network "$net" \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD -e POSTGRES_DB=receiveflow \
+            "$POSTGRES_IMAGE" >/dev/null
+          # Ready only once the real server accepts TCP connections (the
+          # image's first-start setup listens on its socket only).
+          for _ in $(seq 1 60); do
+            if docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d receiveflow; then ready=1; break; fi
+            sleep 1
+          done
+          [ "${ready:-}" = 1 ] || { echo "::error::the throwaway PostgreSQL did not start"; docker logs "$db"; exit 1; }
+
+          echo "::group::roles.sql as postgres"
+          RECEIVEFLOW_OWNER_PASSWORD="$owner_password" RECEIVEFLOW_APP_PASSWORD="$app_password" \
+            PGPASSWORD="$superuser_password" \
+            docker exec -i -e RECEIVEFLOW_OWNER_PASSWORD -e RECEIVEFLOW_APP_PASSWORD -e PGPASSWORD "$db" \
+            psql -X -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -v dbname=receiveflow -f - \
+            < deploy/postgres/roles.sql
+          echo "::endgroup::"
+
+          echo "::group::The migrate image's own command (prisma migrate deploy) as receiveflow_owner"
+          DATABASE_URL="postgresql://receiveflow_owner:$owner_password@$db:5432/receiveflow" \
+            docker run --rm --network "$net" -e DATABASE_URL receiveflow-migrate:ci
+          echo "::endgroup::"
+
+          expected=$(find prisma/migrations -mindepth 2 -maxdepth 2 -name migration.sql | wc -l)
+          result=$(PGPASSWORD="$owner_password" docker exec -e PGPASSWORD "$db" \
+            psql -X -At -h 127.0.0.1 -U receiveflow_owner -d receiveflow -v ON_ERROR_STOP=1 -c \
+            "SELECT count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) || ' ' || count(*) FILTER (WHERE finished_at IS NULL) FROM _prisma_migrations")
+          read -r applied unfinished <<<"$result"
+          echo "Migrations applied: $applied of $expected; unfinished: $unfinished"
+          if [ "$expected" -lt 1 ] || [ "$applied" != "$expected" ] || [ "$unfinished" != 0 ]; then
+            echo "::error::prisma migrate deploy did not apply every migration"
+            exit 1
+          fi
       - name: The web bundle calls https://receiveflow.dk/api
         if: matrix.name == 'web'
         run: |
