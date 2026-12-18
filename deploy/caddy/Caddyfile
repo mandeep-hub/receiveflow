@@ -1,0 +1,71 @@
+# ReceiveFlow's public entry point: HTTPS with Let's Encrypt certificates, in
+# front of the web container (Nginx). Mounted read-only into the caddy service
+# of docker-compose.production.yml, which supplies the {$...} values from
+# .env.production:
+#
+#   APP_DOMAIN    receiveflow.dk. www.<APP_DOMAIN> redirects to it.
+#   ACME_CA       the certificate authority: Let's Encrypt staging first,
+#                 production once staging works (see docs/production-deployment.md).
+#   ACME_EMAIL    contact address for the ACME account.
+#   HSTS_MAX_AGE  seconds browsers must keep using HTTPS. Start short (300) and
+#                 raise it (31536000) once HTTPS has been stable for a while.
+#
+# Certificates, the ACME account and its keys are kept in /data, a persistent
+# volume. Ports 80 and 443 are the only published ports of the whole stack;
+# port 80 only answers ACME HTTP challenges and redirects to HTTPS.
+#
+# Client addresses: Caddy is the first server clients reach, so it ignores any
+# X-Forwarded-* headers they send and sets its own (no trusted_proxies is
+# configured, on purpose). Nginx then appends Caddy's address, which is why the
+# API runs with TRUST_PROXY=2.
+
+{
+	# No admin API: configuration changes need a container restart, and
+	# nothing inside the container can reconfigure Caddy.
+	admin off
+
+	email {$ACME_EMAIL}
+	acme_ca {$ACME_CA}
+
+	servers {
+		# HTTP/1.1 and HTTP/2 over TCP only. HTTP/3 would need UDP 443, which
+		# is neither published nor opened in the Azure network security group.
+		protocols h1 h2
+	}
+}
+
+# Logs every request as JSON to the container's output, without request or
+# response headers: the X-CSRF-Token header is not one Caddy redacts by
+# itself. Reset tokens are never in a URL that reaches the server (they follow
+# a "#"), so URIs are kept.
+(access_log) {
+	log {
+		output stdout
+		format filter {
+			request>headers delete
+			resp_headers delete
+		}
+	}
+}
+
+www.{$APP_DOMAIN} {
+	import access_log
+	redir https://{$APP_DOMAIN}{uri} permanent
+}
+
+{$APP_DOMAIN} {
+	import access_log
+
+	header {
+		Strict-Transport-Security "max-age={$HSTS_MAX_AGE}"
+		-Server
+	}
+
+	# Nginx and the API have their own, smaller limits (1 MB and 256 KB);
+	# this stops anything larger at the edge.
+	request_body {
+		max_size 2MB
+	}
+
+	reverse_proxy web:80
+}

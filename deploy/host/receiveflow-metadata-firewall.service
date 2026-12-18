@@ -1,0 +1,31 @@
+# Loads the metadata-service block (receiveflow-metadata-firewall.sh) before
+# Docker starts. Together with the drop-in
+# docker.service.d/10-receiveflow-metadata-firewall.conf, Docker can't start,
+# and so can't start any container, unless these rules loaded successfully.
+#
+#   VM boot         this unit loads and checks the rules; only then does
+#                   docker.service start and restart the containers. If this
+#                   unit fails, Docker reports "Dependency failed" and stays down.
+#   Docker restart  the rules stay in place: they don't belong to Docker.
+#   reload          `systemctl reload` reloads the rules without touching Docker.
+#   stop/restart    systemd stops Docker (and with it every container) first,
+#                   then removes the rules; a restart loads them again before
+#                   starting Docker. Containers never run without them.
+#
+# Install: docs/production-deployment.md, "Managed identity".
+
+[Unit]
+Description=Block Docker containers from the Azure metadata service
+Before=docker.service containerd.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/receiveflow-metadata-firewall
+ExecReload=/usr/local/sbin/receiveflow-metadata-firewall
+ExecStop=/usr/local/sbin/receiveflow-metadata-firewall --remove
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

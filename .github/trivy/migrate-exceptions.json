@@ -1,0 +1,10 @@
+{
+  "image": "receiveflow-migrate",
+  "approved": "2026-12-18",
+  "expires": "2027-01-17",
+  "document": "docs/security-risk-assessment.md",
+  "exceptions": [
+    { "id": "CVE-2026-40345", "package": "deepmerge-ts", "version": "7.1.5", "severity": "HIGH" },
+    { "id": "CVE-2026-121707", "package": "effect", "version": "3.20.0", "severity": "HIGH" }
+  ]
+}

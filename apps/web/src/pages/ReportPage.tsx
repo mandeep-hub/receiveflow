@@ -1,42 +1,44 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { apiFetch } from "@/api/client";
 import * as XLSX from "xlsx";
-import jsPDF from "jspdf";
-import autoTable from "jspdf-autotable";
-
-type ReportRow = {
-  receivingId: number;
-  receivedAt: string;
-  purchaseOrderId: number;
-  poNumber: string;
-  supplier: string;
-  purchaseOrderItemId: number;
-  articleNumber: string;
-  product: string;
-  quantityOrdered: number;
-  previouslyReceived: number;
-  quantityReceived: number;
-  remainingQuantity: number;
-  difference: number;
-  reasonCode: string | null;
-  actionStatus: string | null;
-  epCount: number;
-};
-
-type ReportResponse = {
-  date: string;
-  summary: {
-    totalPurchaseOrders: number;
-    totalItems: number;
-    totalDelivered: number;
-    totalEpKasser: number;
-    totalDiscrepancies: number;
-  };
-  rows: ReportRow[];
-};
+import type { jsPDF } from "jspdf";
+import {
+  copenhagenDate,
+  deliveryHistoryRows,
+  deliveryResult,
+  DISCREPANCY_NOTE,
+  epKasserCell,
+  formatSignedDifference,
+  isDiscrepancy,
+  LINE_RESULTS_COLUMNS,
+  LINE_RESULTS_EXPLANATION,
+  LINE_RESULTS_TITLE,
+  lineResults,
+  NO_NOT_RECEIVED_TEXT,
+  NOT_RECEIVED_EXPLANATION,
+  NOT_RECEIVED_TITLE,
+  notReceivedLines,
+  notReceivedTotals,
+  outstandingBefore,
+  summaryTableRows,
+  TOTAL_DELIVERED_LABEL,
+  TOTAL_DELIVERED_NOTE,
+  type ReportResponse,
+} from "@/report/reportRows";
+import {
+  discrepancyPdf,
+  discrepancyWorkbook,
+  fullReportPdf,
+  fullReportWorkbook,
+  summaryPdf,
+  summaryWorkbook,
+} from "@/report/reportExports";
 
 function ReportPage() {
-  const [date, setDate] = useState(new Date().toISOString().split("T")[0]);
+  // The report day is a Copenhagen day (see the API), so default to today
+  // in Copenhagen rather than the UTC date.
+  const [date, setDate] = useState(() => copenhagenDate());
 
   const [report, setReport] = useState<ReportResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -50,9 +52,7 @@ function ReportPage() {
       setError("");
       setShowFullReport(false);
 
-      const response = await fetch(
-        `http://localhost:3000/receivings/report?date=${date}`,
-      );
+      const response = await apiFetch(`/receivings/report?date=${date}`);
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => null);
@@ -76,368 +76,76 @@ function ReportPage() {
     return new Date(value).toLocaleString();
   }
 
-  function exportSummaryExcel() {
+  // The files are built in report/reportExports.ts (existing content plus
+  // the "Expected, Not Entered" lines); here they are only named and saved.
+  function runExport(failureMessage: string, save: (current: ReportResponse) => void) {
     if (!report) {
       return;
     }
 
     try {
       setExporting(true);
-
-      const data = [
-        ["ReceiveFlow - End-of-Day Summary"],
-        [`Report Date: ${report.date}`],
-        [],
-        ["Summary", "Value"],
-        ["Total POs", report.summary.totalPurchaseOrders],
-        ["Total Items", report.summary.totalItems],
-        ["Total Delivered", report.summary.totalDelivered],
-        ["Total EP Kasser", report.summary.totalEpKasser],
-        ["Total Discrepancies", report.summary.totalDiscrepancies],
-      ];
-
-      const worksheet = XLSX.utils.aoa_to_sheet(data);
-
-      worksheet["!cols"] = [{ wch: 25 }, { wch: 18 }];
-
-      const workbook = XLSX.utils.book_new();
-
-      XLSX.utils.book_append_sheet(workbook, worksheet, "Summary");
-
-      XLSX.writeFile(workbook, `ReceiveFlow_Summary_${report.date}.xlsx`);
+      save(report);
     } catch (err) {
-      alert(
-        err instanceof Error
-          ? err.message
-          : "Failed to export summary Excel file.",
-      );
+      alert(err instanceof Error ? err.message : failureMessage);
     } finally {
       setExporting(false);
     }
+  }
+
+  function saveWorkbook(workbook: XLSX.WorkBook, fileName: string) {
+    XLSX.writeFile(workbook, fileName);
+  }
+
+  function savePdf(pdf: jsPDF, fileName: string) {
+    pdf.save(fileName);
+  }
+
+  function exportSummaryExcel() {
+    runExport("Failed to export summary Excel file.", (current) =>
+      saveWorkbook(summaryWorkbook(current), `ReceiveFlow_Summary_${current.date}.xlsx`),
+    );
   }
 
   function exportDiscrepanciesExcel() {
-    if (!report) {
-      return;
-    }
-
-    try {
-      setExporting(true);
-
-      const discrepancyRows = report.rows.filter((row) => row.difference !== 0);
-
-      const data = [
-        ["ReceiveFlow - Discrepancy Summary"],
-        [`Report Date: ${report.date}`],
-        [],
-        [
-          "PO Number",
-          "Supplier",
-          "Article",
-          "Product",
-          "Ordered",
-          "Delivered",
-          "Difference",
-          "Reason Code",
-          "Action Required",
-        ],
-        ...discrepancyRows.map((row) => [
-          row.poNumber,
-          row.supplier,
-          row.articleNumber,
-          row.product,
-          row.quantityOrdered,
-          row.quantityReceived,
-          row.difference,
-          row.reasonCode ?? "",
-          row.actionStatus ?? "",
-        ]),
-      ];
-
-      const worksheet = XLSX.utils.aoa_to_sheet(data);
-
-      worksheet["!cols"] = [
-        { wch: 15 },
-        { wch: 25 },
-        { wch: 15 },
-        { wch: 30 },
-        { wch: 12 },
-        { wch: 12 },
-        { wch: 12 },
-        { wch: 25 },
-        { wch: 25 },
-      ];
-
-      const workbook = XLSX.utils.book_new();
-
-      XLSX.utils.book_append_sheet(workbook, worksheet, "Discrepancies");
-
-      XLSX.writeFile(workbook, `ReceiveFlow_Discrepancies_${report.date}.xlsx`);
-    } catch (err) {
-      alert(
-        err instanceof Error
-          ? err.message
-          : "Failed to export discrepancies Excel file.",
-      );
-    } finally {
-      setExporting(false);
-    }
+    runExport("Failed to export discrepancies Excel file.", (current) =>
+      saveWorkbook(discrepancyWorkbook(current), `ReceiveFlow_Discrepancies_${current.date}.xlsx`),
+    );
   }
 
   function exportFullReportExcel() {
-    if (!report) {
-      return;
-    }
-
-    try {
-      setExporting(true);
-
-      const data = [
-        ["ReceiveFlow - Full Receiving Report"],
-        [`Report Date: ${report.date}`],
-        [],
-        [
-          "PO Number",
-          "Supplier",
-          "Article",
-          "Product",
-          "Ordered",
-          "Previously Received",
-          "Delivered",
-          "Remaining",
-          "Difference",
-          "Reason Code",
-          "Action Required",
-          "EP Kasser",
-          "Received At",
-        ],
-        ...report.rows.map((row) => [
-          row.poNumber,
-          row.supplier,
-          row.articleNumber,
-          row.product,
-          row.quantityOrdered,
-          row.previouslyReceived,
-          row.quantityReceived,
-          row.remainingQuantity,
-          row.difference,
-          row.reasonCode ?? "",
-          row.actionStatus ?? "",
-          row.epCount,
-          formatDateTime(row.receivedAt),
-        ]),
-      ];
-
-      const worksheet = XLSX.utils.aoa_to_sheet(data);
-
-      worksheet["!cols"] = [
-        { wch: 15 },
-        { wch: 25 },
-        { wch: 15 },
-        { wch: 30 },
-        { wch: 12 },
-        { wch: 18 },
-        { wch: 12 },
-        { wch: 12 },
-        { wch: 12 },
-        { wch: 25 },
-        { wch: 25 },
-        { wch: 12 },
-        { wch: 22 },
-      ];
-
-      const workbook = XLSX.utils.book_new();
-
-      XLSX.utils.book_append_sheet(
-        workbook,
-        worksheet,
-        "Full Receiving Report",
-      );
-
-      XLSX.writeFile(workbook, `ReceiveFlow_Full_Report_${report.date}.xlsx`);
-    } catch (err) {
-      alert(
-        err instanceof Error
-          ? err.message
-          : "Failed to export full report Excel file.",
-      );
-    } finally {
-      setExporting(false);
-    }
+    runExport("Failed to export full report Excel file.", (current) =>
+      saveWorkbook(
+        fullReportWorkbook(current, formatDateTime),
+        `ReceiveFlow_Full_Report_${current.date}.xlsx`,
+      ),
+    );
   }
 
   function exportSummaryPdf() {
-    if (!report) {
-      return;
-    }
-
-    try {
-      setExporting(true);
-
-      const pdf = new jsPDF();
-
-      pdf.setFontSize(18);
-      pdf.text("ReceiveFlow - End-of-Day Summary", 14, 20);
-
-      pdf.setFontSize(11);
-      pdf.text(`Report Date: ${report.date}`, 14, 28);
-
-      autoTable(pdf, {
-        startY: 38,
-        head: [["Summary", "Value"]],
-        body: [
-          ["Total POs", report.summary.totalPurchaseOrders],
-          ["Total Items", report.summary.totalItems],
-          ["Total Delivered", report.summary.totalDelivered],
-          ["Total EP Kasser", report.summary.totalEpKasser],
-          ["Total Discrepancies", report.summary.totalDiscrepancies],
-        ],
-      });
-
-      pdf.save(`ReceiveFlow_Summary_${report.date}.pdf`);
-    } catch (err) {
-      alert(
-        err instanceof Error ? err.message : "Failed to export summary PDF.",
-      );
-    } finally {
-      setExporting(false);
-    }
+    runExport("Failed to export summary PDF.", (current) =>
+      savePdf(summaryPdf(current), `ReceiveFlow_Summary_${current.date}.pdf`),
+    );
   }
 
   function exportDiscrepanciesPdf() {
-    if (!report) {
-      return;
-    }
-
-    try {
-      setExporting(true);
-
-      const discrepancyRows = report.rows.filter((row) => row.difference !== 0);
-
-      const pdf = new jsPDF({
-        orientation: "landscape",
-      });
-
-      pdf.setFontSize(18);
-      pdf.text("ReceiveFlow - Discrepancy Summary", 14, 20);
-
-      pdf.setFontSize(11);
-      pdf.text(`Report Date: ${report.date}`, 14, 28);
-
-      autoTable(pdf, {
-        startY: 36,
-        head: [
-          [
-            "PO Number",
-            "Supplier",
-            "Article",
-            "Product",
-            "Ordered",
-            "Delivered",
-            "Difference",
-            "Reason",
-            "Action",
-          ],
-        ],
-        body: discrepancyRows.map((row) => [
-          row.poNumber,
-          row.supplier,
-          row.articleNumber,
-          row.product,
-          row.quantityOrdered,
-          row.quantityReceived,
-          row.difference,
-          row.reasonCode ?? "—",
-          row.actionStatus ?? "—",
-        ]),
-        styles: {
-          fontSize: 8,
-        },
-      });
-
-      pdf.save(`ReceiveFlow_Discrepancies_${report.date}.pdf`);
-    } catch (err) {
-      alert(
-        err instanceof Error
-          ? err.message
-          : "Failed to export discrepancies PDF.",
-      );
-    } finally {
-      setExporting(false);
-    }
+    runExport("Failed to export discrepancies PDF.", (current) =>
+      savePdf(discrepancyPdf(current), `ReceiveFlow_Discrepancies_${current.date}.pdf`),
+    );
   }
 
   function exportFullReportPdf() {
-    if (!report) {
-      return;
-    }
-
-    try {
-      setExporting(true);
-
-      const pdf = new jsPDF({
-        orientation: "landscape",
-      });
-
-      pdf.setFontSize(18);
-      pdf.text("ReceiveFlow - Full Receiving Report", 14, 20);
-
-      pdf.setFontSize(11);
-      pdf.text(`Report Date: ${report.date}`, 14, 28);
-
-      autoTable(pdf, {
-        startY: 36,
-        head: [
-          [
-            "PO",
-            "Supplier",
-            "Article",
-            "Product",
-            "Ordered",
-            "Prev. Received",
-            "Delivered",
-            "Remaining",
-            "Difference",
-            "Reason",
-            "Action",
-            "EP",
-            "Received At",
-          ],
-        ],
-        body: report.rows.map((row) => [
-          row.poNumber,
-          row.supplier,
-          row.articleNumber,
-          row.product,
-          row.quantityOrdered,
-          row.previouslyReceived,
-          row.quantityReceived,
-          row.remainingQuantity,
-          row.difference,
-          row.reasonCode ?? "—",
-          row.actionStatus ?? "—",
-          row.epCount,
-          formatDateTime(row.receivedAt),
-        ]),
-        styles: {
-          fontSize: 7,
-        },
-      });
-
-      pdf.save(`ReceiveFlow_Full_Report_${report.date}.pdf`);
-    } catch (err) {
-      alert(
-        err instanceof Error
-          ? err.message
-          : "Failed to export full report PDF.",
-      );
-    } finally {
-      setExporting(false);
-    }
+    runExport("Failed to export full report PDF.", (current) =>
+      savePdf(fullReportPdf(current, formatDateTime), `ReceiveFlow_Full_Report_${current.date}.pdf`),
+    );
   }
 
-  const discrepancyRows =
-    report?.rows.filter((row) => row.difference !== 0) ?? [];
+  // Lines with a discrepancy: all their deliveries of the day, also those
+  // without a discrepancy, and each line's cumulative result.
+  const discrepancyRows = report ? deliveryHistoryRows(report) : [];
+  const discrepancyLineResults = lineResults(discrepancyRows);
+  const notReceived = report ? notReceivedLines(report) : [];
+  const notReceivedTotal = notReceivedTotals(notReceived);
 
   return (
     <div>
@@ -485,48 +193,20 @@ function ReportPage() {
       {report && !error && (
         <div className="mt-8">
           {/* Summary Cards */}
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-5">
-            <div className="rounded-lg border p-4">
-              <p className="text-sm text-muted-foreground">Total POs</p>
+          {/* Same figures as the summary exports: the existing five, then
+              the not-received lines and their outstanding quantity. */}
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+            {summaryTableRows(report).map(([label, value]) => (
+              <div key={label} className="rounded-lg border p-4">
+                <p className="text-sm text-muted-foreground">{label}</p>
 
-              <p className="mt-1 text-2xl font-bold">
-                {report.summary.totalPurchaseOrders}
-              </p>
-            </div>
+                <p className="mt-1 text-2xl font-bold">{value}</p>
 
-            <div className="rounded-lg border p-4">
-              <p className="text-sm text-muted-foreground">Total Items</p>
-
-              <p className="mt-1 text-2xl font-bold">
-                {report.summary.totalItems}
-              </p>
-            </div>
-
-            <div className="rounded-lg border p-4">
-              <p className="text-sm text-muted-foreground">Total Delivered</p>
-
-              <p className="mt-1 text-2xl font-bold">
-                {report.summary.totalDelivered}
-              </p>
-            </div>
-
-            <div className="rounded-lg border p-4">
-              <p className="text-sm text-muted-foreground">Total EP Kasser</p>
-
-              <p className="mt-1 text-2xl font-bold">
-                {report.summary.totalEpKasser}
-              </p>
-            </div>
-
-            <div className="rounded-lg border p-4">
-              <p className="text-sm text-muted-foreground">
-                Total Discrepancies
-              </p>
-
-              <p className="mt-1 text-2xl font-bold">
-                {report.summary.totalDiscrepancies}
-              </p>
-            </div>
+                {label === TOTAL_DELIVERED_LABEL && (
+                  <p className="mt-1 text-xs text-muted-foreground">{TOTAL_DELIVERED_NOTE}</p>
+                )}
+              </div>
+            ))}
           </div>
 
           {/* Discrepancy Summary View */}
@@ -537,9 +217,13 @@ function ReportPage() {
                   <h2 className="text-xl font-semibold">Discrepancy Summary</h2>
 
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Receiving items with a difference from the expected
-                    remaining quantity.
+                    Every delivery on this date of PO lines with a
+                    discrepancy, in the order they were saved, including
+                    deliveries without a discrepancy (for example one that
+                    completed the outstanding quantity).
                   </p>
+
+                  <p className="mt-1 text-sm font-medium">{DISCREPANCY_NOTE}</p>
                 </div>
 
                 <Button
@@ -586,6 +270,14 @@ function ReportPage() {
                         </th>
 
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
+                          Received Before
+                        </th>
+
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
+                          Outstanding Before
+                        </th>
+
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
                           Delivered
                         </th>
 
@@ -600,6 +292,10 @@ function ReportPage() {
                         <th className="whitespace-nowrap px-3 py-3 text-left font-medium">
                           Action Required
                         </th>
+
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">
+                          Delivery Result
+                        </th>
                       </tr>
                     </thead>
 
@@ -607,7 +303,9 @@ function ReportPage() {
                       {discrepancyRows.map((row) => (
                         <tr
                           key={`${row.receivingId}-${row.purchaseOrderItemId}`}
-                          className="border-b last:border-0 hover:bg-muted/30"
+                          className={`border-b last:border-0 hover:bg-muted/30 ${
+                            isDiscrepancy(row) ? "" : "text-muted-foreground"
+                          }`}
                         >
                           <td className="whitespace-nowrap px-3 py-2 font-medium">
                             {row.poNumber}
@@ -630,6 +328,14 @@ function ReportPage() {
                           </td>
 
                           <td className="px-3 py-2 text-right">
+                            {row.previouslyReceived}
+                          </td>
+
+                          <td className="px-3 py-2 text-right">
+                            {outstandingBefore(row)}
+                          </td>
+
+                          <td className="px-3 py-2 text-right">
                             {row.quantityReceived}
                           </td>
 
@@ -642,9 +348,7 @@ function ReportPage() {
                                   : "text-muted-foreground"
                             }`}
                           >
-                            {row.difference > 0
-                              ? `+${row.difference}`
-                              : row.difference}
+                            {formatSignedDifference(row.difference)}
                           </td>
 
                           <td className="whitespace-nowrap px-3 py-2">
@@ -654,10 +358,70 @@ function ReportPage() {
                           <td className="whitespace-nowrap px-3 py-2">
                             {row.actionStatus ?? "—"}
                           </td>
+
+                          <td className="whitespace-nowrap px-3 py-2 font-medium">
+                            {deliveryResult(row)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {/* Cumulative result of each line above */}
+              {discrepancyLineResults.length > 0 && (
+                <div className="mt-6">
+                  <h3 className="text-lg font-semibold">{LINE_RESULTS_TITLE}</h3>
+
+                  <p className="mt-1 text-sm text-muted-foreground">{LINE_RESULTS_EXPLANATION}</p>
+
+                  <div className="mt-3 overflow-x-auto rounded-lg border">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b bg-muted/40">
+                          {LINE_RESULTS_COLUMNS.map((name, index) => (
+                            <th
+                              key={name}
+                              className={`whitespace-nowrap px-3 py-3 font-medium ${
+                                index < 4 ? "text-left" : "text-right"
+                              }`}
+                            >
+                              {name}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+
+                      <tbody>
+                        {discrepancyLineResults.map((result) => (
+                          <tr
+                            key={`${result.poNumber}-${result.articleNumber}`}
+                            className="border-b last:border-0 hover:bg-muted/30"
+                          >
+                            <td className="whitespace-nowrap px-3 py-2 font-medium">{result.poNumber}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.supplier}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.articleNumber}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{result.product}</td>
+                            <td className="px-3 py-2 text-right">{result.quantityOrdered}</td>
+                            <td className="px-3 py-2 text-right">{result.totalReceived}</td>
+                            <td className="px-3 py-2 text-right font-semibold">{result.finalOutstanding}</td>
+                            <td
+                              className={`px-3 py-2 text-right font-semibold ${
+                                result.finalDifference < 0
+                                  ? "text-destructive"
+                                  : result.finalDifference > 0
+                                    ? "text-green-600"
+                                    : "text-muted-foreground"
+                              }`}
+                            >
+                              {formatSignedDifference(result.finalDifference)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
             </div>
@@ -675,6 +439,8 @@ function ReportPage() {
                   <p className="mt-1 text-sm text-muted-foreground">
                     All receiving records for {report.date}.
                   </p>
+
+                  <p className="mt-1 text-sm font-medium">{DISCREPANCY_NOTE}</p>
                 </div>
 
                 <Button
@@ -720,15 +486,15 @@ function ReportPage() {
                         </th>
 
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
-                          Previously Received
+                          Received Before
+                        </th>
+
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
+                          Outstanding Before
                         </th>
 
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
                           Delivered
-                        </th>
-
-                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
-                          Remaining
                         </th>
 
                         <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
@@ -784,11 +550,11 @@ function ReportPage() {
                           </td>
 
                           <td className="px-3 py-2 text-right">
-                            {row.quantityReceived}
+                            {outstandingBefore(row)}
                           </td>
 
                           <td className="px-3 py-2 text-right">
-                            {row.remainingQuantity}
+                            {row.quantityReceived}
                           </td>
 
                           <td
@@ -800,9 +566,7 @@ function ReportPage() {
                                   : "text-muted-foreground"
                             }`}
                           >
-                            {row.difference > 0
-                              ? `+${row.difference}`
-                              : row.difference}
+                            {formatSignedDifference(row.difference)}
                           </td>
 
                           <td className="whitespace-nowrap px-3 py-2">
@@ -814,7 +578,7 @@ function ReportPage() {
                           </td>
 
                           <td className="px-3 py-2 text-right">
-                            {row.epCount}
+                            {epKasserCell(row.epCount)}
                           </td>
 
                           <td className="whitespace-nowrap px-3 py-2">
@@ -828,6 +592,62 @@ function ReportPage() {
               )}
             </div>
           )}
+
+          {/* Expected, Not Entered: expected lines with nothing entered on this date.
+              Shown in both views; separate from the delivery rows above (a
+              line entered as 0 is a delivery row, with its reason and action). */}
+          <div className="mt-8">
+            <h2 className="text-xl font-semibold">{NOT_RECEIVED_TITLE}</h2>
+
+            <p className="mt-1 text-sm text-muted-foreground">{NOT_RECEIVED_EXPLANATION}</p>
+
+            {notReceived.length === 0 ? (
+              <div className="mt-4 rounded-lg border p-8 text-center">
+                <p className="font-medium">{NO_NOT_RECEIVED_TEXT}</p>
+              </div>
+            ) : (
+              <>
+                <p className="mt-2 text-sm">
+                  {notReceivedTotal.lines} line{notReceivedTotal.lines === 1 ? "" : "s"}, outstanding
+                  now {notReceivedTotal.outstanding}.
+                </p>
+
+                <div className="mt-4 overflow-x-auto rounded-lg border">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b bg-muted/40">
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">PO Number</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Supplier</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Article</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-left font-medium">Product</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Ordered</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">
+                          Previously Received
+                        </th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Outstanding Now</th>
+                        <th className="whitespace-nowrap px-3 py-3 text-right font-medium">Delivered</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {notReceived.map((line) => (
+                        <tr key={line.purchaseOrderItemId} className="border-b last:border-0 hover:bg-muted/30">
+                          <td className="whitespace-nowrap px-3 py-2 font-medium">{line.poNumber}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{line.supplier}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{line.articleNumber}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{line.product}</td>
+                          <td className="px-3 py-2 text-right">{line.quantityOrdered}</td>
+                          <td className="px-3 py-2 text-right">{line.previouslyReceived}</td>
+                          <td className="px-3 py-2 text-right font-semibold">{line.quantityExpected}</td>
+                          <td className="px-3 py-2 text-right text-muted-foreground">0</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
 
           {/* Export Reports */}
           <div className="mt-8 rounded-lg border p-6">

@@ -1,0 +1,15 @@
+# Starts receiveflow-backup.service every day at 01:15 UTC (02:15 in Denmark in
+# winter, 03:15 in summer). Persistent: a run missed while the VM was off
+# happens at the next boot. No random delay, so uploads arrive at the same
+# time each day, well inside the 26-hour window of the "no backup" alert.
+
+[Unit]
+Description=Daily ReceiveFlow database backup
+
+[Timer]
+OnCalendar=*-*-* 01:15:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,339 @@
+# ReceiveFlow in production on one Azure VM: Caddy (HTTPS) → Nginx (web) →
+# API → PostgreSQL 16. See docs/production-deployment.md for the full
+# procedure. Every command passes the production env file explicitly:
+#
+#   docker compose -f docker-compose.production.yml --env-file .env.production <command>
+#
+# The development setup (docker-compose.yml) is separate and unchanged. This
+# file builds nothing: the ReceiveFlow images are pulled from GHCR by digest
+# (API_IMAGE, WEB_IMAGE, MIGRATE_IMAGE), and the third-party images are pinned
+# by version and digest too.
+#
+# Networks: only edge reaches the outside world; the other three are internal
+# (no route out). Each container joins only the networks it needs:
+#
+#   internet ⇄ :80/:443 ⇄ caddy ─proxy─ web ─app─ api ─data─ db
+#                          │edge                         │
+#                     (ACME only)              migrate, grants, db-roles
+#
+#   edge   caddy                 outbound for Let's Encrypt; the published ports
+#   proxy  caddy, web            internal
+#   app    web, api              internal
+#   data   api, db, one-off jobs internal
+#
+# Only caddy publishes ports. Caddy can't reach the API or the database; Nginx
+# can't reach the database; the API and the database have no internet access.
+#
+# The proxy chain is client → Caddy → Nginx → API, so the API trusts two
+# proxies (TRUST_PROXY=2). Caddy ignores X-Forwarded-* headers from clients.
+#
+# One-off jobs (never started by `up`):
+#   profile setup: db-roles  roles.sql, as the PostgreSQL superuser
+#   profile ops:   migrate   prisma migrate deploy, as receiveflow_owner
+#                  grants    grants.sql, as receiveflow_owner
+#
+# Memory limits are sized for a 4 GiB VM (docs/production-deployment.md,
+# "Resource limits"): the long-running services together at most 1920 MiB,
+# 2432 MiB while migrate runs, leaving the OS and Docker at least ~1.4 GiB.
+
+name: receiveflow-prod
+
+x-logging: &logging
+  # Docker's "local" driver rotates and compresses: at most 5 files of 10 MB
+  # per container, so logs can't fill the disk.
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  # -------------------------------------------------------------------------
+  # Caddy: TLS termination and the HTTP→HTTPS and www redirects. The only
+  # service with published ports, and the only one with internet access.
+  # -------------------------------------------------------------------------
+  caddy:
+    <<: *defaults
+    image: ${CADDY_IMAGE:?Set CADDY_IMAGE in .env.production}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in .env.production}
+      ACME_CA: ${ACME_CA:?Set ACME_CA in .env.production}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env.production}
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:?Set HSTS_MAX_AGE in .env.production}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - edge
+      - proxy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+          pids: 200
+    depends_on:
+      web:
+        condition: service_healthy
+
+  # -------------------------------------------------------------------------
+  # Nginx: the React app, and /api/ forwarded to the API. Reached only by
+  # Caddy; never published.
+  # -------------------------------------------------------------------------
+  web:
+    <<: *defaults
+    image: ${WEB_IMAGE:?Set WEB_IMAGE in .env.production}
+    networks:
+      - proxy
+      - app
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /run
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      # The master process starts as root, binds port 80, then runs its
+      # workers as the nginx user.
+      - CHOWN
+      - SETGID
+      - SETUID
+      - NET_BIND_SERVICE
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+          pids: 100
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # -------------------------------------------------------------------------
+  # The API, as receiveflow_app. No published port and no internet access.
+  # -------------------------------------------------------------------------
+  api:
+    <<: *defaults
+    image: ${API_IMAGE:?Set API_IMAGE in .env.production}
+    # Forwards stop signals; the API finishes active requests within 8 s
+    # (SHUTDOWN_TIMEOUT_MS), well inside the grace period.
+    init: true
+    stop_grace_period: 15s
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://receiveflow_app:${RECEIVEFLOW_APP_PASSWORD:?Set RECEIVEFLOW_APP_PASSWORD in .env.production}@db:5432/receiveflow
+      FRONTEND_ORIGIN: https://${APP_DOMAIN:?Set APP_DOMAIN in .env.production}
+      # Caddy, then Nginx.
+      TRUST_PROXY: "2"
+      PORT: "3000"
+      # No email service yet: reset links are not offered; administrators
+      # reset passwords (docs/production-deployment.md).
+      MAIL_TRANSPORT: disabled
+      # V8 collects garbage before reaching the container's limit (512M),
+      # instead of being killed by it.
+      NODE_OPTIONS: --max-old-space-size=320
+    networks:
+      - app
+      - data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+          pids: 200
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # -------------------------------------------------------------------------
+  # PostgreSQL 16. Its data lives in the external volume receiveflow-prod-pgdata,
+  # which `docker compose down -v` can't remove. No published port.
+  # The superuser ("postgres") is only for db-roles and emergencies.
+  #
+  # The guarded entrypoint refuses to create a new, empty database unless the
+  # volume carries a one-time marker (deploy/host/receiveflow-volumes.sh), so
+  # a lost or replaced volume stops the stack instead of starting it empty.
+  # The database is in a subdirectory of the volume, beside that marker.
+  # -------------------------------------------------------------------------
+  db:
+    <<: *defaults
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env.production}
+    entrypoint: ["sh", "/receiveflow/guarded-entrypoint.sh"]
+    # 50 connections: receiveflow_app may use 25, receiveflow_owner 10, plus
+    # the superuser's reserved 3. 256 MB of shared buffers: a quarter of the
+    # container's memory.
+    command: ["postgres", "-c", "max_connections=50", "-c", "shared_buffers=256MB"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?Set POSTGRES_SUPERUSER_PASSWORD in .env.production}
+      POSTGRES_DB: receiveflow
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/guarded-entrypoint.sh:/receiveflow/guarded-entrypoint.sh:ro
+    networks:
+      - data
+    shm_size: 128m
+    deploy:
+      resources:
+        limits:
+          cpus: "1.50"
+          memory: 1024M
+          pids: 300
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d receiveflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # One-off jobs. Started explicitly with `run --rm`; never by `up`.
+  # -------------------------------------------------------------------------
+
+  # Creates or updates receiveflow_owner and receiveflow_app (roles.sql), as
+  # the superuser. Passwords reach psql through the environment, never its
+  # command line. Run once at setup, and again to rotate a password.
+  db-roles:
+    <<: *defaults
+    restart: "no"
+    profiles: ["setup"]
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env.production}
+    user: postgres
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-h", "db", "-U", "postgres", "-d", "postgres",
+              "-v", "dbname=receiveflow", "-f", "/deploy/postgres/roles.sql"]
+    environment:
+      PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?Set POSTGRES_SUPERUSER_PASSWORD in .env.production}
+      RECEIVEFLOW_OWNER_PASSWORD: ${RECEIVEFLOW_OWNER_PASSWORD:?Set RECEIVEFLOW_OWNER_PASSWORD in .env.production}
+      RECEIVEFLOW_APP_PASSWORD: ${RECEIVEFLOW_APP_PASSWORD:?Set RECEIVEFLOW_APP_PASSWORD in .env.production}
+    volumes:
+      - ./deploy/postgres:/deploy/postgres:ro
+    networks:
+      - data
+    read_only: true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Applies committed Prisma migrations, as receiveflow_owner. Run after a
+  # backup, before the new API version starts; then run grants.
+  migrate:
+    <<: *defaults
+    restart: "no"
+    profiles: ["ops"]
+    image: ${MIGRATE_IMAGE:?Set MIGRATE_IMAGE in .env.production}
+    environment:
+      DATABASE_URL: postgresql://receiveflow_owner:${RECEIVEFLOW_OWNER_PASSWORD:?Set RECEIVEFLOW_OWNER_PASSWORD in .env.production}@db:5432/receiveflow
+    networks:
+      - data
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Applies deploy/postgres/grants.sql, as receiveflow_owner. Run after every
+  # migrate; it refuses to run while any table lacks a permission decision.
+  grants:
+    <<: *defaults
+    restart: "no"
+    profiles: ["ops"]
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env.production}
+    user: postgres
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-h", "db", "-U", "receiveflow_owner", "-d", "receiveflow",
+              "-f", "/deploy/postgres/grants.sql"]
+    environment:
+      PGPASSWORD: ${RECEIVEFLOW_OWNER_PASSWORD:?Set RECEIVEFLOW_OWNER_PASSWORD in .env.production}
+    volumes:
+      - ./deploy/postgres:/deploy/postgres:ro
+    networks:
+      - data
+    read_only: true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    depends_on:
+      db:
+        condition: service_healthy
+
+networks:
+  # The only network with a route out (Caddy's ACME requests). The VM's
+  # firewall (deploy/host/) blocks every container from the Azure metadata
+  # service.
+  edge:
+    name: receiveflow-prod-edge
+  proxy:
+    name: receiveflow-prod-proxy
+    internal: true
+  app:
+    name: receiveflow-prod-app
+    internal: true
+  data:
+    name: receiveflow-prod-data
+    internal: true
+
+volumes:
+  # External: created once by deploy/host/receiveflow-volumes.sh create, never
+  # by Compose. Compose refuses to start if one is missing, and neither
+  # `docker compose down -v` nor a renamed project can delete them.
+  pgdata:
+    external: true
+    name: receiveflow-prod-pgdata
+  caddy-data:
+    external: true
+    name: receiveflow-prod-caddy-data
+  caddy-config:
+    external: true
+    name: receiveflow-prod-caddy-config

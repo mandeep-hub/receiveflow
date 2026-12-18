@@ -1,0 +1,428 @@
+# ReceiveFlow CI: tests, type checks, configuration checks, and the three
+# production images built and scanned. It never pushes an image and never
+# logs in to a registry; publishing is publish.yml, started by hand.
+#
+# Runs on pull requests, on pushes to main, and as the first stage of
+# publish.yml (workflow_call), so published images pass exactly these checks.
+# docs/ci-cd.md explains every job.
+#
+# Every action is pinned to a full commit SHA (the version in the comment);
+# every downloaded tool is checked against a pinned SHA-256.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The Node.js version of the images (NODE_IMAGE in both Dockerfiles; a
+  # unit test keeps them equal).
+  NODE_VERSION: 22.24.0
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # API: type checks, unit tests, then every test against a throwaway
+  # PostgreSQL 16, with the fixtures as receiveflow_owner and the app under
+  # test as receiveflow_app.
+  # ---------------------------------------------------------------------------
+  api:
+    name: API tests and type checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # Same image and digest as POSTGRES_IMAGE in .env.production.example
+        # (a unit test keeps them equal). The env context isn't available here.
+        image: postgres:16.16-trixie@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        env:
+          POSTGRES_USER: postgres
+          # Not a secret: the superuser of a database that exists only on this
+          # single-use runner, reachable only on its loopback address.
+          POSTGRES_PASSWORD: ci-only-superuser-on-a-throwaway-runner
+          POSTGRES_DB: receiveflow_test
+        ports:
+          - 127.0.0.1:5432:5432
+        # Over TCP: the image's temporary first-start server listens only on
+        # its socket, so this passes only once the real server runs.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d receiveflow_test"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: yarn
+          cache-dependency-path: |
+            yarn.lock
+            apps/api/yarn.lock
+      - name: Install (root for the Prisma CLI; apps/api)
+        run: |
+          yarn --version | grep -q '^1\.' || { echo "::error::Yarn 1 expected"; exit 1; }
+          yarn install --frozen-lockfile --non-interactive
+          yarn --cwd apps/api install --frozen-lockfile --non-interactive
+      - name: Generate the Prisma Client (makes no connection)
+        run: DATABASE_URL=postgresql://placeholder:placeholder@localhost:5432/placeholder node_modules/.bin/prisma generate
+      - name: Type check the API and its tests
+        working-directory: apps/api
+        run: |
+          node_modules/.bin/tsc --noEmit
+          node_modules/.bin/tsc --noEmit --ignoreConfig --allowImportingTsExtensions --module nodenext \
+            --moduleResolution nodenext --target es2022 --strict --esModuleInterop --skipLibCheck --types node \
+            test/*.ts test/unit/*.ts
+      - name: Create an empty .env.test (the test scripts load it; settings come from the environment)
+        run: install -m 600 /dev/null apps/api/.env.test
+      - name: Unit tests (no database)
+        run: yarn --cwd apps/api test:unit
+      - name: psql 15 or newer (roles.sql reads passwords with \getenv)
+        run: |
+          major=$(psql --version 2>/dev/null | sed -nE 's/^psql \(PostgreSQL\) ([0-9]+).*/\1/p')
+          if [ -z "$major" ] || [ "$major" -lt 15 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-16
+          fi
+          psql --version
+      - name: Prepare receiveflow_test, then run every API test with the app as receiveflow_app
+        env:
+          SUPERUSER_PASSWORD: ci-only-superuser-on-a-throwaway-runner
+        run: |
+          set -euo pipefail
+          # Per-run passwords: only in this step's shell, masked in the log,
+          # never written to a file or to $GITHUB_ENV.
+          owner_password=$(openssl rand -hex 32)
+          app_password=$(openssl rand -hex 32)
+          echo "::add-mask::$owner_password"
+          echo "::add-mask::$app_password"
+          owner_url="postgresql://receiveflow_owner:${owner_password}@localhost:5432/receiveflow_test"
+          app_url="postgresql://receiveflow_app:${app_password}@localhost:5432/receiveflow_test"
+
+          echo "::group::1. roles.sql, as the postgres superuser, from the postgres maintenance database"
+          RECEIVEFLOW_OWNER_PASSWORD="$owner_password" RECEIVEFLOW_APP_PASSWORD="$app_password" \
+          PGPASSWORD="$SUPERUSER_PASSWORD" \
+            psql -X -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+              -v dbname=receiveflow_test -f deploy/postgres/roles.sql
+          echo "::endgroup::"
+
+          echo "::group::2. prisma migrate deploy, as receiveflow_owner"
+          DATABASE_URL="$owner_url" node_modules/.bin/prisma migrate deploy
+          echo "::endgroup::"
+
+          echo "::group::3. grants.sql, as receiveflow_owner"
+          PGPASSWORD="$owner_password" \
+            psql -X -h localhost -U receiveflow_owner -d receiveflow_test -v ON_ERROR_STOP=1 \
+              -f deploy/postgres/grants.sql
+          echo "::endgroup::"
+
+          echo "::group::4. every API test: fixtures as receiveflow_owner, the app as receiveflow_app"
+          cd apps/api
+          env -u DATABASE_URL \
+            TEST_DATABASE_URL="$owner_url" \
+            TEST_APP_DATABASE_URL="$app_url" \
+            TEST_REQUIRE_APP_ROLE=1 \
+            yarn test
+          echo "::endgroup::"
+
+  # ---------------------------------------------------------------------------
+  # Web: lint, type check, tests, and the production build.
+  # ---------------------------------------------------------------------------
+  web:
+    name: Web tests, lint and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: yarn
+          cache-dependency-path: apps/web/yarn.lock
+      - name: Install
+        run: yarn --cwd apps/web install --frozen-lockfile --non-interactive
+      - name: Lint
+        run: yarn --cwd apps/web lint
+      - name: Type check
+        working-directory: apps/web
+        run: node_modules/.bin/tsc -b
+      - name: Tests
+        run: yarn --cwd apps/web test
+      - name: Production build
+        env:
+          VITE_API_URL: https://receiveflow.dk/api
+        run: yarn --cwd apps/web build
+
+  # ---------------------------------------------------------------------------
+  # Configuration: shell scripts, the production Compose file, the workflows.
+  # ---------------------------------------------------------------------------
+  config:
+    name: Scripts, Compose file and workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell scripts (syntax, shellcheck)
+        run: |
+          for f in deploy/host/*.sh deploy/postgres/*.sh; do
+            if head -1 "$f" | grep -q bash; then bash -n "$f"; else dash -n "$f"; fi
+          done
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
+          shellcheck --version | head -2
+          shellcheck -S warning deploy/host/*.sh deploy/postgres/*.sh
+      - name: The production Compose file resolves (example settings, dummy values)
+        run: |
+          set -euo pipefail
+          settings=$(mktemp)
+          sed -E \
+            -e 's/<github-owner>/example/g' \
+            -e 's/<digest>/0000000000000000000000000000000000000000000000000000000000000000/g' \
+            -e 's/<APP_DOMAIN>/receiveflow.example/g' \
+            -e 's/^([A-Z_]+)=$/\1=ci-dummy-value-0123456789abcdef0123456789abcdef/' \
+            .env.production.example >"$settings"
+          docker compose -f docker-compose.production.yml --env-file "$settings" config --quiet
+          rm -f "$settings"
+      - name: Install actionlint 1.7.12 and zizmor 1.33.1 (SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$tools"
+          cd "$tools"
+          curl -sSfL -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum -c -
+          curl -sSfL -o zizmor.tar.gz \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  zizmor.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          tar -xzf zizmor.tar.gz
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: actionlint
+        run: actionlint -color
+      - name: zizmor (workflow security audit; offline, no GitHub token)
+        run: zizmor --offline --min-severity low .github/workflows
+
+  # ---------------------------------------------------------------------------
+  # Images: build all three, never push. Check each image's start command and
+  # user, the web bundle's API address, and scan for vulnerabilities.
+  # ---------------------------------------------------------------------------
+  images:
+    name: Image ${{ matrix.name }} (build and scan, not pushed)
+    needs: [api, web, config]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            dockerfile: apps/api/Dockerfile
+            target: runtime
+            build-args: ""
+          - name: migrate
+            dockerfile: apps/api/Dockerfile
+            target: migrate
+            build-args: ""
+          - name: web
+            dockerfile: apps/web/Dockerfile
+            target: runtime
+            build-args: VITE_API_URL=https://receiveflow.dk/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (loaded into the runner's Docker only; not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.build-args }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: receiveflow-${{ matrix.name }}:ci
+          cache-from: type=gha,scope=image-${{ matrix.name }}
+          cache-to: type=gha,scope=image-${{ matrix.name }},mode=max
+      - name: Start command and user
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          case "$NAME" in
+            api) expected='["node","dist/server.js"] node' ;;
+            migrate) expected='["node_modules/.bin/prisma","migrate","deploy"] node' ;;
+            web) expected='' ;;
+          esac
+          actual=$(docker image inspect -f '{{json .Config.Cmd}} {{.Config.User}}' "receiveflow-$NAME:ci")
+          echo "receiveflow-$NAME: $actual"
+          if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+            echo "::error::receiveflow-$NAME runs '$actual', expected '$expected'"
+            exit 1
+          fi
+      - name: Migrate image contents (no mysql2; Prisma 7.9.1)
+        if: matrix.name == 'migrate'
+        run: |
+          set -euo pipefail
+          # No network: these only read the image. The placeholder URL is
+          # never connected to; prisma.config.ts just requires one to be set.
+          docker run --rm --network none --entrypoint sh receiveflow-migrate:ci -c \
+            'test ! -e /app/node_modules/mysql2' \
+            || { echo "::error::/app/node_modules/mysql2 exists in the migrate image"; exit 1; }
+          version=$(docker run --rm --network none \
+            -e DATABASE_URL=postgresql://placeholder:placeholder@placeholder:5432/placeholder \
+            --entrypoint node_modules/.bin/prisma receiveflow-migrate:ci --version)
+          echo "$version"
+          grep -Eq '^prisma +: 7\.9\.1$' <<<"$version" \
+            || { echo "::error::the migrate image does not contain Prisma 7.9.1"; exit 1; }
+      - name: Migrate image runs prisma migrate deploy against a throwaway PostgreSQL 16
+        if: matrix.name == 'migrate'
+        env:
+          # Same image as production (.env.production.example, POSTGRES_IMAGE).
+          POSTGRES_IMAGE: postgres:16.16-trixie@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        run: |
+          set -euo pipefail
+          # A database that exists only for this step, on this single-use
+          # runner: an internal Docker network (no route out, nothing
+          # published on the runner), removed again when the step ends.
+          net="receiveflow-migrate-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          db="$net-db"
+          cleanup() {
+            docker rm -f "$db" >/dev/null 2>&1 || true
+            docker network rm "$net" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # Fresh passwords, masked before first use, passed only through
+          # environment variables (never on a command line or to a file).
+          superuser_password=$(openssl rand -hex 32)
+          owner_password=$(openssl rand -hex 32)
+          app_password=$(openssl rand -hex 32)
+          echo "::add-mask::$superuser_password"
+          echo "::add-mask::$owner_password"
+          echo "::add-mask::$app_password"
+
+          docker network create --internal "$net" >/dev/null
+          POSTGRES_PASSWORD="$superuser_password" docker run -d --name "$db" --network "$net" \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD -e POSTGRES_DB=receiveflow \
+            "$POSTGRES_IMAGE" >/dev/null
+          # Ready only once the real server accepts TCP connections (the
+          # image's first-start setup listens on its socket only).
+          for _ in $(seq 1 60); do
+            if docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d receiveflow; then ready=1; break; fi
+            sleep 1
+          done
+          [ "${ready:-}" = 1 ] || { echo "::error::the throwaway PostgreSQL did not start"; docker logs "$db"; exit 1; }
+
+          echo "::group::roles.sql as postgres"
+          RECEIVEFLOW_OWNER_PASSWORD="$owner_password" RECEIVEFLOW_APP_PASSWORD="$app_password" \
+            PGPASSWORD="$superuser_password" \
+            docker exec -i -e RECEIVEFLOW_OWNER_PASSWORD -e RECEIVEFLOW_APP_PASSWORD -e PGPASSWORD "$db" \
+            psql -X -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -v dbname=receiveflow -f - \
+            < deploy/postgres/roles.sql
+          echo "::endgroup::"
+
+          echo "::group::The migrate image's own command (prisma migrate deploy) as receiveflow_owner"
+          DATABASE_URL="postgresql://receiveflow_owner:$owner_password@$db:5432/receiveflow" \
+            docker run --rm --network "$net" -e DATABASE_URL receiveflow-migrate:ci
+          echo "::endgroup::"
+
+          expected=$(find prisma/migrations -mindepth 2 -maxdepth 2 -name migration.sql | wc -l)
+          result=$(PGPASSWORD="$owner_password" docker exec -e PGPASSWORD "$db" \
+            psql -X -At -h 127.0.0.1 -U receiveflow_owner -d receiveflow -v ON_ERROR_STOP=1 -c \
+            "SELECT count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) || ' ' || count(*) FILTER (WHERE finished_at IS NULL) FROM _prisma_migrations")
+          read -r applied unfinished <<<"$result"
+          echo "Migrations applied: $applied of $expected; unfinished: $unfinished"
+          if [ "$expected" -lt 1 ] || [ "$applied" != "$expected" ] || [ "$unfinished" != 0 ]; then
+            echo "::error::prisma migrate deploy did not apply every migration"
+            exit 1
+          fi
+      - name: The web bundle calls https://receiveflow.dk/api
+        if: matrix.name == 'web'
+        run: |
+          docker run --rm --network none --entrypoint sh receiveflow-web:ci -c \
+            'grep -rqF "https://receiveflow.dk/api" /usr/share/nginx/html/assets && grep -q "location /api/" /etc/nginx/conf.d/default.conf'
+      - name: Install Trivy 0.77.0 (SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/trivy"
+          mkdir -p "$tools"
+          cd "$tools"
+          curl -sSfL -o trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Vulnerability scan (fails on HIGH or CRITICAL with a fix available)
+        # The API and web images: strict, no exceptions.
+        if: matrix.name != 'migrate'
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress "receiveflow-$NAME:ci"
+      # The migrate image: the same scan, written as JSON and printed in full,
+      # then judged by the time-limited exception policy, which fails on any
+      # finding but the two accepted ones and after the expiry date
+      # (docs/security-risk-assessment.md).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.name == 'migrate'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          # The policy script needs no packages: no cache to read or poison.
+          package-manager-cache: false
+      - name: Vulnerability scan of the migrate image (JSON report)
+        id: migrate-scan
+        if: matrix.name == 'migrate'
+        run: |
+          set -euo pipefail
+          # The image ID the policy must find in the report (Trivy's
+          # Metadata.ImageID is this daemon ID for a local image).
+          image_id=$(docker image inspect -f '{{.Id}}' receiveflow-migrate:ci)
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 0 --no-progress --format json --output trivy-migrate.json receiveflow-migrate:ci
+          test -s trivy-migrate.json || { echo "::error::Trivy wrote no JSON report"; exit 1; }
+          echo "image-id=$image_id" >> "$GITHUB_OUTPUT"
+      - name: Migrate image vulnerability report (full table)
+        if: matrix.name == 'migrate'
+        run: trivy convert --format table trivy-migrate.json
+      - name: Migrate image vulnerability policy (only the time-limited exceptions; fails on anything else)
+        if: always() && matrix.name == 'migrate' && steps.migrate-scan.outcome == 'success'
+        env:
+          IMAGE_ID: ${{ steps.migrate-scan.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/trivy-exception-policy.mjs --policy .github/trivy/migrate-exceptions.json \
+            --report trivy-migrate.json --today "$(date -u +%F)" \
+            --image receiveflow-migrate:ci --image-id "$IMAGE_ID"
+      - name: Keep the migrate image's Trivy report (also when the table or policy step fails)
+        if: always() && matrix.name == 'migrate' && steps.migrate-scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-migrate-report
+          path: trivy-migrate.json
+          if-no-files-found: error
+          retention-days: 30

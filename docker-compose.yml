@@ -1,0 +1,124 @@
+# ReceiveFlow on Docker: PostgreSQL 16, a one-off migration job, the API and
+# the Nginx web server. Only the web server is reachable from the host.
+#
+#   cp .env.docker.example .env.docker      # then fill in POSTGRES_PASSWORD
+#   docker compose --env-file .env.docker up -d --build
+#   open http://localhost:8080              # or your WEB_HOST_PORT
+#
+# Always pass --env-file .env.docker (or provide the same variables through
+# another environment source Compose supports, such as the shell). The
+# variables used below come only from there; without them, required ones such
+# as POSTGRES_PASSWORD are missing and Compose stops with an error.
+#
+# This setup runs the API in development mode over plain http
+# (NODE_ENV unset, emails printed to the API log). It does not touch the
+# local PostgreSQL 14 or its development and test databases: the database
+# here lives in its own Docker volume and no database port is published.
+
+name: receiveflow
+
+services:
+  # -------------------------------------------------------------------------
+  # PostgreSQL 16. Data is kept in the named volume "pgdata" across restarts
+  # and rebuilds. Reachable only from the other services, as db:5432.
+  # -------------------------------------------------------------------------
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env.docker}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.docker}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env.docker}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # $$ leaves the variables to the container's shell, so the check uses
+      # the values the server was started with.
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # Applies the committed Prisma migrations (prisma migrate deploy) once the
+  # database is healthy, then exits. Never restarted.
+  # -------------------------------------------------------------------------
+  migrate:
+    image: receiveflow-migrate
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # -------------------------------------------------------------------------
+  # The API, on port 3000 inside the Docker network only. Starts after the
+  # migrations have finished successfully.
+  # -------------------------------------------------------------------------
+  api:
+    image: receiveflow-api
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    restart: unless-stopped
+    # A small init process forwards stop signals and reaps child processes,
+    # so the API shuts down promptly on `docker compose stop`.
+    init: true
+    # The API waits up to 8 seconds for active requests on shutdown
+    # (SHUTDOWN_TIMEOUT_MS in apps/api/src/startServer.ts); this must stay
+    # longer than that, or Docker kills it before it has finished.
+    stop_grace_period: 15s
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      FRONTEND_ORIGIN: http://localhost:${WEB_HOST_PORT:-8080}
+      # One proxy (Nginx in the web service) sits in front of the API.
+      TRUST_PROXY: "1"
+      PORT: "3000"
+      MAIL_TRANSPORT: console
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # -------------------------------------------------------------------------
+  # Nginx: serves the React app and forwards /api/ to the API. The only
+  # service published to the host.
+  # -------------------------------------------------------------------------
+  web:
+    image: receiveflow-web
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Written into the JavaScript bundle at build time: rebuild the web
+        # image (--build) after changing WEB_HOST_PORT.
+        VITE_API_URL: http://localhost:${WEB_HOST_PORT:-8080}/api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEB_HOST_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  pgdata:

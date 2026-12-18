@@ -1,0 +1,61 @@
+# Runs one database backup (receiveflow-backup.sh), started daily by
+# receiveflow-backup.timer. docs/backup-and-restore.md, "The backup service:
+# privileges and hardening", explains each setting.
+#
+# Why root: `docker compose exec` needs the Docker API socket,
+# /run/docker.sock (owner root, group docker, mode 0660). Access to that
+# socket is equivalent to root on the VM, whoever holds it, so a dedicated
+# user in the docker group would gain nothing and would add a second
+# root-equivalent account. The script also writes root-only files.
+#
+# Root, but boxed in: no Linux capabilities at all (root still owns the
+# socket and its own files, so none are needed), a read-only view of the
+# system except its two directories, and no access to other users' homes.
+#
+# Install: docs/backup-and-restore.md, "Set up the VM".
+
+[Unit]
+Description=Back up the ReceiveFlow database to Azure Blob Storage
+Requires=docker.service
+After=docker.service receiveflow-metadata-firewall.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/receiveflow-backup run daily
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+
+# Files: everything read-only except the state and backup directories.
+# /var/lib/receiveflow is created by systemd; /var/backups/receiveflow must
+# exist (setup creates it), or the service fails to start, loudly.
+ProtectSystem=strict
+StateDirectory=receiveflow
+StateDirectoryMode=0700
+ReadWritePaths=/var/backups/receiveflow
+ProtectHome=read-only
+PrivateTmp=yes
+
+# Privileges: none beyond owning the files it uses.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+
+# Kernel and system: nothing to change.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+# Network: the Docker socket (unix), HTTPS and the metadata service
+# (inet/inet6), and netlink, which address lookups use.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
